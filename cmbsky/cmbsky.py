@@ -375,7 +375,7 @@ class CMBSky(object):
                 ksz=False, rksz=False, radiops=False, allfg=False,
                 cmb_unlensed_alms=None,
                 cmb_alms=None, lmax=4000,
-                fg_mask=None, mean_fill_fgs=True,
+                fg_mask=None, mean_fill_fgs=True, dg_fill_fgs=False,
                 fg_model_map=None, bl=None,
                 survey_mask_hpix=None, mask_beamed_map=False,
                 source_flux_cut=None, flux_cut_freq=None):
@@ -451,14 +451,17 @@ class CMBSky(object):
 
                 if fg_mask is not None:
                     if survey_mask_hpix is not None:
-                        total_mask=fg_mask*(survey_mask_hpix>0.1)
+                        total_mask=fg_mask*(survey_mask_hpix>0.5)
                     else:
                         total_mask=fg_mask
-                    print("applying fg_mask")
+                    print("applying fg_mask after subtracting mean")
                     mean_val = (fg_map_beamed[total_mask]).mean()
-                    print("mean filling map with value:", mean_val)
-                    print("median =", np.median(fg_map_beamed[total_mask]))
-                    fg_map_beamed[~fg_mask] = mean_val
+                    fg_map_beamed -= mean_val
+                    #mean_val = (fg_map_beamed[total_mask]).mean()
+                    #print("mean filling map with value:", mean_val)
+                    #print("median =", np.median(fg_map_beamed[total_mask]))
+                    print("applied fg_mask with fsky:", float(fg_mask.sum())/len(fg_mask))
+                    fg_map_beamed[~fg_mask] = 0.
 
                 if survey_mask_hpix is not None:
                     print("applying survey_mask_hpix")
@@ -488,11 +491,19 @@ class CMBSky(object):
             #make the masked map and alms
             if not np.all(fg_mask == True):
                 if mean_fill_fgs:
+                    assert dg_fill_fgs is False
                     fg_map_masked = fg_map.copy()
                     mask_inds = np.where(~fg_mask)[0]
                     fg_map_fill_value = (fg_map[fg_mask]).mean()
                     fg_map_masked[mask_inds] = fg_map_fill_value
                     outputs["fg_map_fill_value"] = fg_map_fill_value
+                elif dg_fill_fgs:
+                    print("downgrade-filling fg mask")
+                    fg_map_zero_masked = fg_map * fg_mask.astype(int)
+                    fg_map_zero_masked_dg = hp.ud_grade(fg_map_zero_masked, 512)
+                    fg_map_masked = fg_map.copy()
+                    mask_inds = np.where(~fg_mask)[0]
+                    fg_map_masked[mask_inds] = (hp.ud_grade(fg_map_zero_masked_dg, self.nside))[mask_inds]
                 else:
                     fg_map_masked = fg_map * fg_mask.astype(int)
                     outputs["fg_map_fill_value"] = 0.
