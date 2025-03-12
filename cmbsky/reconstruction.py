@@ -1,4 +1,4 @@
-import numpy as np
+qimport numpy as np
 import healpy as hp
 import pytempura
 from pytempura import norm_general, noise_spec
@@ -2728,7 +2728,7 @@ def test_secondary(use_mpi=False, nsim=10, from_pkl=False):
         fig,ax=plt.subplots(figsize=(5,4))
         
         ax.errorbar(0.95*ell_mids, S_raw_mean-S_gaussian_mean,
-                    yerr=np.sqrt(S_raw_err**2+S_gaussian_err**2
+                    yerr=np.sqrt(S_raw_err**2+S_gaussian_err**2),
                     linestyle='-', color='C0', label="brute force")
         
         ax.plot(0.95*ell_mids, cl_dict["S_fast"], '--', color='C0', label="fast")

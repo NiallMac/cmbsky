@@ -9,7 +9,7 @@ import healpy as hp
 #    "cmbsky", "defaults.yaml")
 defaults_file = os.path.join(os.path.dirname(__file__), "defaults.yaml")
 with open(defaults_file,'rb') as f:
-    DEFAULTS=yaml.load(f)
+    DEFAULTS=yaml.safe_load(f)
 
 def get_disable_mpi():
     try:

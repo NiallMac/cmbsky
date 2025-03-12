@@ -382,41 +382,63 @@ class CMBSky(object):
 
         if flux_cut_freq is None:
             flux_cut_freq=freq
+            
         outputs = {}
         fg_map = np.zeros(hp.nside2npix(self.nside))
         has_fgs = False
         if fg_mask is None:
             fg_mask = np.ones_like(fg_map, dtype=bool)
 
+        source_flux_cut_mask = np.ones_like(fg_map, dtype=bool)
+
+        if source_flux_cut is not None:
+            if not isinstance(source_flux_cut, list):
+                source_flux_cut = [source_flux_cut]
+        if flux_cut_freq is not None:
+            if not isinstance(flux_cut_freq, list):
+                flux_cut_freq = [flux_cut_freq]
+        
         if allfg:
             print("doing allfg")
             allfg_temp = self.get_allfg_temp(freq)
             if source_flux_cut is not None:
-                print("cutting allfg flux > %.2f mJY at %s GHz"%(source_flux_cut, flux_cut_freq))
-                flux_density_MJy = allfg_temp / get_cib_conversion_factor(freq)
-                flux_mask = self.get_flux_mask(
-                    flux_density_MJy, source_flux_cut)
-                allfg_temp[~flux_mask] = (allfg_temp[flux_mask]).mean()
+                for flux_cut,cut_freq in zip(source_flux_cut, flux_cut_freq):
+                    print("cutting allfg flux > %.2f mJY at %s GHz"%(flux_cut, cut_freq))
+                    flux_density_MJy = self.get_allfg_temp(cut_freq) / get_cib_conversion_factor(cut_freq)
+                    source_flux_cut_mask *= self.get_flux_mask(
+                    flux_density_MJy, flux_cut)
+                #allfg_temp[~flux_mask] = (allfg_temp[flux_mask]).mean()
             fg_map += allfg_temp
             has_fgs = True
             
         if cib:
             cib_temp = self.get_cib_temp(freq)
             if source_flux_cut is not None:
-                print("cutting cib flux > %.2f mJY at %s GHz"%(source_flux_cut, flux_cut_freq))
-                cib_flux_mask = self.get_cib_flux_mask(flux_cut_freq, source_flux_cut)
-                cib_temp[~cib_flux_mask] = (cib_temp[cib_flux_mask]).mean()
+                for flux_cut, cut_freq in zip(source_flux_cut, flux_cut_freq):
+                    print(flux_cut, cut_freq)
+                    print("cutting cib flux > %.2f mJY at %s GHz"%(flux_cut, cut_freq))
+                    source_flux_cut_mask *= self.get_cib_flux_mask(cut_freq, flux_cut)
+                #cib_temp[~cib_flux_mask] = (cib_temp[cib_flux_mask]).mean()
             fg_map += cib_temp
             has_fgs = True
+
         if radiops:
             ps_temp = self.get_radio_ps_temp(freq)
             if source_flux_cut is not None:
-                print("cutting radio source flux > %.2f mJY at %s GHz"%(source_flux_cut, flux_cut_freq))
-                ps_flux_mask = self.get_radio_ps_flux_mask(flux_cut_freq, source_flux_cut)
-                ps_temp *= ps_flux_mask
+                for flux_cut,cut_freq in zip(source_flux_cut, flux_cut_freq):
+                    print("cutting radio source flux > %.2f mJY at %s GHz"%(source_flux_cut, flux_cut_freq))
+                    source_flux_cut_mask *= self.get_radio_ps_flux_mask(cut_freq, flux_cut)
+                #ps_temp *= ps_flux_mask
             fg_map += ps_temp
             has_fgs = True
 
+        if dg_fill_fgs:
+            fg_map_masked = fg_map * source_flux_cut_mask
+            fg_map[~source_flux_cut_mask] = hp.ud_grade(
+                (hp.ud_grade(fg_map_masked, 512)), self.nside)[~source_flux_cut_mask]
+        else:
+            fg_map[~source_flux_cut_mask] = fg_map[source_flux_cut_mask].mean()
+            
         if tsz:
             tsz_temp = self.get_tsz_temp(freq)
             fg_map += tsz_temp
@@ -554,8 +576,6 @@ class CMBSky(object):
 
         total_alms = np.zeros(hp.Alm.getsize(lmax), dtype=np.complex128)
         if cmb:
-            print(type(cmb_alms))
-            print(cmb_alms)
             total_alms += cmb_alms.astype(np.complex128)
         if has_fgs:
             #fg_alms = hp.map2alm(fg_map, lmax=lmax)
