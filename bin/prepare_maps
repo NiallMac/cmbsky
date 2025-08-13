@@ -279,7 +279,6 @@ def cibdbeta_sed(freq_GHz, freq0=145.*1.e9, beta=1.2, T_cib=24., lmax=None):
 
 def response_fnc_cibdbeta(freq_GHz, lmax=None):
     return cibdbeta_sed(freq_GHz) / cibdbeta_sed(145.)
-    #return get_mix(float(qid), "CIB_dBeta")#/get_mix(145., "CIB_dBeta")
 
 def response_fnc_tsz_wpassband(qid, lmax=None):
     print("including passband in tSZ response function")
