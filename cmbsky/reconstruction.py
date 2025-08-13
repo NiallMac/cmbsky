@@ -1,4 +1,4 @@
-qimport numpy as np
+import numpy as np
 import healpy as hp
 import pytempura
 from pytempura import norm_general, noise_spec
