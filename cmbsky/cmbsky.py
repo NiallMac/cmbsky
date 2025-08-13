@@ -26,6 +26,11 @@ c=2.99792458e8
 kb = 1.38064852e-23
 T_cmb=2.7255
 
+
+CHANNEL_DICT = {"websky" : {"f090" : "0093",
+                         "f150" : "0145"}
+            }
+
 def y_to_deltaToverT(freq_Ghz):
     x = float(freq_Ghz)/56.8
     return T_cmb * (x * (np.exp(x)+1)/(np.exp(x)-1) - 4) * 1e6
@@ -47,26 +52,7 @@ def cib_sed(freq, lmax=None, beta=1.2, T_cib=24.):
 def response_fnc_cib(qid, lmax=None):
     return cib_sed(qid)/cib_sed(145.)
 
-class ClBinner(object):
-    def __init__(self, lmin=10, lmax=300, nbin=20):
-        self.lmin=lmin
-        self.lmax=lmax
-        self.nbin=nbin
-        self.bin_lims = np.ceil(np.linspace(
-            self.lmin, self.lmax+1, self.nbin+1
-        )).astype(int)
-        self.deltal = np.diff(self.bin_lims)
-        self.bin_mids = 0.5*(self.bin_lims[:-1]
-                             +self.bin_lims[1:])
-        
-    def __call__(self, cl):
-        L = np.arange(len(cl)).astype(int)
-        w = 2*L+1
-        cl_binned = np.zeros(self.nbin)
-        for i in range(self.nbin):
-            use = (L>=self.bin_lims[i])*(L<self.bin_lims[i+1])
-            cl_binned[i] = np.average(cl[use], weights=w[use])
-        return cl_binned
+
 
 def get_cib_conversion_factor(freq, T_cmb=2.7255):
     #get factor for converting delta flux density in MJy
@@ -84,28 +70,12 @@ def flux_density_to_temp(freq):
     return (1.05e3 * (np.exp(x)-1)**2 *
             np.exp(-x) * (freq / 100)**-4)
 
-def get_matched_filter_mask(
-        input_map, fl, threshold_flux,
-        ):
-    """
-    Parameters
-    ----------
-    input_map: np.array
-      healpix input map
-    fl: np.array
-      filter
-    """
-    lmax = len(filter_of_ell)-1
-    nside = hp.npix2nside(len(input_map))
-    #filter map
-    filtererd_alm = hp.almxfl(hp.map2alm(input_map, lmax=lmax),
-                              fl)
-    filtered_map = hp.alm2map(filtered_alm, nside)
     
 class CMBSky(object):
     def __init__(self, data_dir):
         self.data_dir = data_dir
         self.halodata = None
+        self.channel_dict = {}
 
     def get_cmb1_alms(self, cmb_seed, sim_name, lmax):
         f = opj(self.data_dir,
@@ -249,10 +219,14 @@ class CMBSky(object):
         ))
         return mask
 
-    def get_radio_ps_flux_mask(self, freq, flux_cut):
+    def get_radio_ps_flux_mask(self, freq_label, flux_cut):
         """
         Get flux mask for radio point-sources
         """
+        if freq_label in self.channel_dict:
+            freq = self.channel_dict[freq_label]
+        else:
+            freq = freq_label
         print("getting radio ps mask")
         ps_temp = self.get_radio_ps_temp(freq)
         ps_flux_density = ps_temp / flux_density_to_temp(float(freq))
@@ -317,7 +291,7 @@ class CMBSky(object):
                 assert isinstance(flux_cut_freq, list)
                 total_radiops_flux_mask = np.ones_like(fg_mask)
                 for cut, cut_freq in zip(radiops_flux_cut,
-                                         flux_cut_freq):
+                                flux_cut_freq):
                     if cut is None:
                         print("no radio point-source flux cut applied at %s GHz"%cut_freq)
                         continue
@@ -371,15 +345,22 @@ class CMBSky(object):
                 "4e3_2048_50_50_ksz.fits"
                 ))
     
-    def get_sky(self, freq, cmb=True, cib=False, tsz=False,
+    def get_sky(self, freq_label, cmb=True, cib=False, tsz=False,
                 ksz=False, rksz=False, radiops=False, allfg=False,
                 cmb_unlensed_alms=None,
                 cmb_alms=None, lmax=4000,
                 fg_mask=None, mean_fill_fgs=True, dg_fill_fgs=False,
                 fg_model_map=None, bl=None,
                 survey_mask_hpix=None, mask_beamed_map=False,
-                source_flux_cut=None, flux_cut_freq=None):
+                source_flux_cut=None, flux_cut_freq=None,
+                ):
 
+        if freq_label in self.channel_dict:
+            freq = self.channel_dict[freq_label]
+        else:
+            freq = freq_label
+            
+        
         if flux_cut_freq is None:
             flux_cut_freq=freq
             
@@ -403,10 +384,13 @@ class CMBSky(object):
             allfg_temp = self.get_allfg_temp(freq)
             if source_flux_cut is not None:
                 for flux_cut,cut_freq in zip(source_flux_cut, flux_cut_freq):
-                    print("cutting allfg flux > %.2f mJY at %s GHz"%(flux_cut, cut_freq))
-                    flux_density_MJy = self.get_allfg_temp(cut_freq) / get_cib_conversion_factor(cut_freq)
-                    source_flux_cut_mask *= self.get_flux_mask(
-                    flux_density_MJy, flux_cut)
+                    if flux_cut is not None:
+                        print("cutting allfg flux > %.2f mJY at %s GHz"%(flux_cut, cut_freq))
+                        flux_density_MJy = self.get_allfg_temp(cut_freq) / get_cib_conversion_factor(cut_freq)
+                        source_flux_cut_mask *= self.get_flux_mask(
+                        flux_density_MJy, flux_cut)
+                    else:
+                        print("no source flux cut for freq %s"%cut_freq)
                 #allfg_temp[~flux_mask] = (allfg_temp[flux_mask]).mean()
             fg_map += allfg_temp
             has_fgs = True
@@ -415,9 +399,12 @@ class CMBSky(object):
             cib_temp = self.get_cib_temp(freq)
             if source_flux_cut is not None:
                 for flux_cut, cut_freq in zip(source_flux_cut, flux_cut_freq):
-                    print(flux_cut, cut_freq)
-                    print("cutting cib flux > %.2f mJY at %s GHz"%(flux_cut, cut_freq))
-                    source_flux_cut_mask *= self.get_cib_flux_mask(cut_freq, flux_cut)
+                    if flux_cut is not None:
+                        print(flux_cut, cut_freq)
+                        print("cutting cib flux > %.2f mJY at %s GHz"%(flux_cut, cut_freq))
+                        source_flux_cut_mask *= self.get_cib_flux_mask(cut_freq, flux_cut)
+                    else:
+                        print("no source flux cut for freq %s"%cut_freq)
                 #cib_temp[~cib_flux_mask] = (cib_temp[cib_flux_mask]).mean()
             fg_map += cib_temp
             has_fgs = True
@@ -426,8 +413,11 @@ class CMBSky(object):
             ps_temp = self.get_radio_ps_temp(freq)
             if source_flux_cut is not None:
                 for flux_cut,cut_freq in zip(source_flux_cut, flux_cut_freq):
-                    print("cutting radio source flux > %.2f mJY at %s GHz"%(source_flux_cut, flux_cut_freq))
-                    source_flux_cut_mask *= self.get_radio_ps_flux_mask(cut_freq, flux_cut)
+                    if flux_cut is not None:
+                        print("cutting radio source flux > %.2f mJY at %s GHz"%(flux_cut, cut_freq))
+                        source_flux_cut_mask *= self.get_radio_ps_flux_mask(cut_freq, flux_cut)
+                    else:
+                        print("no source flux cut for freq %s"%cut_freq)
                 #ps_temp *= ps_flux_mask
             fg_map += ps_temp
             has_fgs = True
@@ -454,52 +444,49 @@ class CMBSky(object):
             fg_map += rksz_temp
             has_fgs = True
 
-        if mask_beamed_map:
-            if ((fg_model_map is None) and (survey_mask_hpix is None) and (np.all(fg_mask==1))):
-                fg_alms = hp.map2alm(fg_map, lmax=lmax)
-            else:
-                print("masking beamed map")
-                print("applying beam")
-                mlmax=3*self.nside-1
-                fg_alm = hp.map2alm(fg_map, lmax=mlmax)
-                fg_alm_beamed = curvedsky.almxfl(fg_alm, bl[:mlmax+1])
-                fg_map_beamed = hp.alm2map(fg_alm_beamed, self.nside)
+        if mask_beamed_map or (fg_model_map is not None):
+            print("masking beamed map")
+            print("applying beam")
+            mlmax=3*self.nside-1
+            fg_alm = hp.map2alm(fg_map, lmax=mlmax)
+            fg_alm_beamed = curvedsky.almxfl(fg_alm, bl[:mlmax+1])
+            fg_map_beamed = hp.alm2map(fg_alm_beamed, self.nside)
 
-                if fg_model_map is not None:
-                    print("subtracting fg_model_map")
-                    fg_model_map_hpix = reproject.map2healpix(fg_model_map,
-                                                              nside=self.nside)
-                    fg_map_beamed -= fg_model_map_hpix
+            if fg_model_map is not None:
+                print("subtracting fg_model_map")
+                fg_model_map_hpix = reproject.map2healpix(fg_model_map,
+                                                          nside=self.nside)
+                fg_map_beamed -= fg_model_map_hpix
 
-                if fg_mask is not None:
-                    if survey_mask_hpix is not None:
-                        total_mask=fg_mask*(survey_mask_hpix>0.5)
-                    else:
-                        total_mask=fg_mask
-                    print("applying fg_mask after subtracting mean")
-                    mean_val = (fg_map_beamed[total_mask]).mean()
-                    fg_map_beamed -= mean_val
-                    #mean_val = (fg_map_beamed[total_mask]).mean()
-                    #print("mean filling map with value:", mean_val)
-                    #print("median =", np.median(fg_map_beamed[total_mask]))
-                    print("applied fg_mask with fsky:", float(fg_mask.sum())/len(fg_mask))
-                    fg_map_beamed[~fg_mask] = 0.
-
+            if fg_mask is not None:
                 if survey_mask_hpix is not None:
-                    print("applying survey_mask_hpix")
-                    fg_map_beamed *= survey_mask_hpix
-                    #also calculate w factors
-                    outputs["w1"] = (survey_mask_hpix).mean()
-                    outputs["w2"] = (survey_mask_hpix**2).mean()
-                    outputs["w4"] = (survey_mask_hpix**4).mean()
-                    print("applied survey mask with fsky:",outputs["w1"])
-                    
-                outputs["fg_map_beamed"] = fg_map_beamed
-                fg_alms = curvedsky.almxfl(
-                    hp.map2alm(fg_map_beamed, lmax=lmax),
-                    1./bl[:lmax+1]
-                    )
-                fg_map = hp.alm2map(fg_alms, self.nside)
+                    total_mask=fg_mask*(survey_mask_hpix>0.5)
+                else:
+                    total_mask=fg_mask
+                print("filling fg_mask with map mean")
+                mean_val = (fg_map_beamed[total_mask]).mean()
+                #fg_map_beamed -= mean_val
+                #mean_val = (fg_map_beamed[total_mask]).mean()
+                #print("mean filling map with value:", mean_val)
+                #print("median =", np.median(fg_map_beamed[total_mask]))
+                print("applied fg_mask with fsky:", float(fg_mask.sum())/len(fg_mask))
+                fg_map_beamed[~fg_mask] = mean_val
+
+            if survey_mask_hpix is not None:
+                print("applying survey_mask_hpix")
+                fg_map_beamed *= survey_mask_hpix
+                #also calculate w factors
+                outputs["w1"] = (survey_mask_hpix).mean()
+                outputs["w2"] = (survey_mask_hpix**2).mean()
+                outputs["w4"] = (survey_mask_hpix**4).mean()
+                print("applied survey mask with fsky:",outputs["w1"])
+                
+            outputs["fg_map_beamed"] = fg_map_beamed
+            fg_alms = curvedsky.almxfl(
+                hp.map2alm(fg_map_beamed, lmax=lmax),
+                1./bl[:lmax+1]
+                )
+            fg_map = hp.alm2map(fg_alms, self.nside)
         else:
             if survey_mask_hpix is not None:
                 fg_map *= survey_mask_hpix
@@ -543,35 +530,47 @@ class CMBSky(object):
         
         if cmb:
             if cmb_alms is None:
-                if (cmb_unlensed_alms is None):
-                    cmb_alms = self.get_cmb_lensed_orig_alms(
+                cmb_alms = self.get_cmb_lensed_orig_alms(
                         lmax=lmax, survey_mask_hpix=survey_mask_hpix)
-                else:
-                    #Lens the cmb alms using the kappa field
-                    print("cmb_unlensed_alms provided, lensing these")
-                    cmb_lmax = hp.Alm.getlmax(cmb_unlensed_alms[0].size)
-                    print("cmb lmax=%d"%cmb_lmax)
-                    kappa_alms = self.get_kappa_alms(lmax=cmb_lmax)
-                    def kappa_to_phi(kappa_alm):
-                        return curvedsky.almxfl(
-                            alm=kappa_alm,
-                            lfilter=lambda x: 1./(x*(x+1)/2))
-                    phi_alms = kappa_to_phi(kappa_alms).astype(np.complex64)
-                    res = 0.5*utils.arcmin
-                    proj='car'
-                    shape, wcs = enmap.fullsky_geometry(res=res, proj=proj)
-                    print("doing lensing on %s map with res %f"%(
-                        proj, res/utils.arcmin))
-                    print(shape, wcs, phi_alms.dtype, cmb_unlensed_alms[0].dtype)
-                    t_lensed = lensing.lens_map_curved(
-                        shape, wcs, phi_alms,
-                        cmb_unlensed_alms[0])[0]
-                    if survey_mask_hpix is not None:
-                        cmb_alms = curvedsky.map2alm(t_lensed, lmax=cmb_lmax)
-                        cmb_map = hp.alm2map(cmb_alms, self.nside)
-                        cmb_alms = hp.map2alm(cmb_map*survey_mask_hpix, lmax=lmax)
-                    else:
-                        cmb_alms = curvedsky.map2alm(t_lensed, lmax=lmax)
+            else:
+                assert len(cmb_alms)==3
+                cmb_map = hp.alm2map(cmb_alms[0], nside=self.nside)
+                if survey_mask_hpix is not None:
+                    cmb_map *= survey_mask_hpix
+                cmb_alms = hp.map2alm(cmb_map, lmax=lmax)
+                #elif use_unlensed_cmb:
+                #    print("using unlensed cmb alms")
+                #    assert len(cmb_unlensed_alms)==3
+                #    cmb_map = hp.alm2map(cmb_unlensed_alms[0], nside=self.nside)
+                #    if survey_mask_hpix is not None:
+                #        cmb_map *= survey_mask_hpix
+                #    cmb_alms = hp.map2alm(cmb_map)
+                #else:
+                #    #Lens the cmb alms using the kappa field
+                #    print("cmb_unlensed_alms provided, lensing these")
+                #    cmb_lmax = hp.Alm.getlmax(cmb_unlensed_alms[0].size)
+                #    print("cmb lmax=%d"%cmb_lmax)
+                #    kappa_alms = self.get_kappa_alms(lmax=cmb_lmax)
+                #    def kappa_to_phi(kappa_alm):
+                #        return curvedsky.almxfl(
+                #            alm=kappa_alm,
+                #            lfilter=lambda x: 1./(x*(x+1)/2))
+                #    phi_alms = kappa_to_phi(kappa_alms).astype(np.complex64)
+                #    res = 0.5*utils.arcmin
+                #    proj='car'
+                #    shape, wcs = enmap.fullsky_geometry(res=res, proj=proj)
+                #    print("doing lensing on %s map with res %f"%(
+                #        proj, res/utils.arcmin))
+                #    print(shape, wcs, phi_alms.dtype, cmb_unlensed_alms[0].dtype)
+                #    t_lensed = lensing.lens_map_curved(
+                #        shape, wcs, phi_alms,
+                #        cmb_unlensed_alms[0])[0]
+                #    if survey_mask_hpix is not None:
+                #        cmb_alms = curvedsky.map2alm(t_lensed, lmax=cmb_lmax)
+                #        cmb_map = hp.alm2map(cmb_alms, self.nside)
+                #        cmb_alms = hp.map2alm(cmb_map*survey_mask_hpix, lmax=lmax)
+                #    else:
+                #        cmb_alms = curvedsky.map2alm(t_lensed, lmax=lmax)
 
 
         total_alms = np.zeros(hp.Alm.getsize(lmax), dtype=np.complex128)
@@ -619,7 +618,11 @@ class SehgalSky(CMBSky):
     def get_cmb1_alms(self, cmb_seed, lmax):
         return super(SehgalSky, self).get_cmb1_alms(cmb_seed, "sehgal", lmax)
         
-    def get_cib_temp(self, freq):
+    def get_cib_temp(self, freq_label):
+        if freq_label in self.channel_dict:
+            freq = self.channel_dict[freq_label]
+        else:
+            freq = freq_label
         filename = opj(self.data_dir,
         "%03d_ir_pts_healpix_nopell_Nside4096_DeltaT_uK_lininterp_CIBrescale0p75.fits"%int(freq)
         )
@@ -628,7 +631,11 @@ class SehgalSky(CMBSky):
             m *= self.rescale_cib
         return m
     
-    def get_cib_flux_mask(self, freq, flux_cut):
+    def get_cib_flux_mask(self, freq_label, flux_cut):
+        if freq_label in self.channel_dict:
+            freq = self.channel_dict[freq_label]
+        else:
+            freq = freq_label
         """
         Get a mask which excludes regions with
         flux greater than flux_cut, in mJY.
@@ -648,7 +655,11 @@ class SehgalSky(CMBSky):
         m = hp.read_map(filename)
         return m
     
-    def get_tsz_temp(self, freq):
+    def get_tsz_temp(self, freq_label):
+        if freq_label in self.channel_dict:
+            freq = self.channel_dict[freq_label]
+        else:
+            freq = freq_label
         """frequency in GHz"""
         y = hp.read_map(
             opj(self.data_dir,
@@ -967,6 +978,7 @@ class WebSky(CMBSky):
                  ksz_map_name = 'ksz.fits',
                  websky_cosmo = {'Omega_M': 0.31, 'Omega_B': 0.049, 'Omega_L': 0.69, 
                                  'h': 0.68, 'sigma_8': 0.81, 'n_s':0.965},
+                 channel_dict = CHANNEL_DICT["websky"],
     ):
         super().__init__(data_dir)
 
@@ -977,6 +989,7 @@ class WebSky(CMBSky):
         self.halo_catalog_name = halo_catalog_name
         self.halodata = None #this will be set
         #on calling self.load_halo_catalog
+        channel_dict = self.channel_dict
 
     def get_cmb1_alms(self, cmb_seed, lmax):
         return super(WebSky, self).get_cmb1_alms(cmb_seed, "websky", lmax)
@@ -1208,16 +1221,25 @@ class WebSky(CMBSky):
         
         return opj(self.data_dir, self.ksz_map_name)
 
-    def get_tsz_temp(self, freq):
+    def get_tsz_temp(self, freq_label):
+        if freq_label in self.channel_dict:
+            freq = self.channel_dict[freq_label]
+        else:
+            freq = freq_label
         fn = self.comptony_map_file_name()
         y_map = hp.ud_grade(hp.read_map(fn), self.nside)
         return y_map * y_to_deltaToverT(float(freq))
         #return y_map*CONVERSION_FACTORS['Y'][self.fmt_freq(freq)]
 
-    def get_radio_ps_map(self, freq):
+    def get_radio_ps_map(self, freq_label):
         """
         Returns flux density in MJy/sr
         """
+        if freq_label in self.channel_dict:
+            freq = self.channel_dict[freq_label]
+        else:
+            freq = freq_label
+        
         if freq == "0278":
             freq_use = "0275"
         elif freq == "0225":
@@ -1251,23 +1273,35 @@ class WebSky(CMBSky):
         return kappa_alms
 
     
-    def get_cib_flux_mask(self, freq, flux_cut):
+    def get_cib_flux_mask(self, freq_label, flux_cut):
         """
         Get a mask which excludes regions with
         flux greater than flux_cut, in mJY.
         """
+        if freq_label in self.channel_dict:
+            freq = self.channel_dict[freq_label]
+        else:
+            freq = freq_label
         cib_map = hp.read_map(
             self.cib_map_file_name(freq=freq)
             )
         return self.get_flux_mask(cib_map, flux_cut)
 
-    def get_cib_temp(self, freq):
+    def get_cib_temp(self, freq_label):
+        if freq_label in self.channel_dict:
+            freq = self.channel_dict[freq_label]
+        else:
+            freq = freq_label
         cib_map = hp.read_map(
             self.cib_map_file_name(freq=freq))
         #return cib_map*CONVERSION_FACTORS['CIB'][self.fmt_freq(freq)]
         return cib_map * get_cib_conversion_factor(freq)
 
-    def get_radio_ps_temp(self, freq):
+    def get_radio_ps_temp(self, freq_label):
+        if freq_label in self.channel_dict:
+            freq = self.channel_dict[freq_label]
+        else:
+            freq = freq_label
         ps_map = self.get_radio_ps_map(freq)
         return ps_map*flux_density_to_temp(float(freq))
 
@@ -1379,7 +1413,6 @@ class AgoraSky(CMBSky):
             filename = opj(self.data_dir, "act",
                            "agora_act_%sghz_lradNG_uk.fits"%int(freq)
                            )
-
         return hp.ud_grade(
             hp.read_map(filename), self.nside)
 
@@ -1387,7 +1420,6 @@ class AgoraSky(CMBSky):
         filename = opj(self.data_dir, "act",
                            "agora_act_90ghz_lkszNGbahamas80_uk.fits"
                            )
-
         return hp.ud_grade(
             hp.read_map(filename), self.nside)
 
