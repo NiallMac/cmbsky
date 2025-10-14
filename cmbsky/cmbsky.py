@@ -344,6 +344,212 @@ class CMBSky(object):
             opj(self.data_dir,
                 "4e3_2048_50_50_ksz.fits"
                 ))
+
+    def get_sky_car(self, freq_label, cmb=True, cib=False, tsz=False,
+                ksz=False, rksz=False, radiops=False, allfg=False,
+                cmb_unlensed_alms=None,
+                cmb_alms=None, lmax=10000,
+                fg_mask_hpix=None, mean_fill_fgs=True, dg_fill_fgs=False,
+                fg_model_map=None, bl=None,
+                survey_mask=None, mask_beamed_map=True,
+                source_flux_cut=None, flux_cut_freq=None, shape=None,
+                    wcs=None
+                ):
+        """
+        The simulations tend to be stored in healpix
+        Of course...we could convert them to car, maybe that's 
+        easiest? But for now...
+        """
+        outputs = {}
+        if survey_mask is not None:
+            assert shape is None
+            assert wcs is None
+            shape, wcs = survey_mask.shape, survey_mask.wcs
+
+            #also calculate w factors
+            outputs["w1"] = maps.wfactor(1,survey_mask)
+            outputs["w2"] = maps.wfactor(2,survey_mask)
+            outputs["w4"] = maps.wfactor(4,survey_mask)
+            
+        else:
+            outputs["w1"] = 1.
+            outputs["w2"] = 1.
+            outputs["w4"] = 1.
+            
+        pixsizemap = enmap.pixsizemap(shape, wcs)
+
+        if freq_label in self.channel_dict:
+            freq = self.channel_dict[freq_label]
+        else:
+            freq = freq_label
+            
+        if flux_cut_freq is None:
+            flux_cut_freq=freq
+            
+        fg_map_hpix = np.zeros(hp.nside2npix(self.nside))
+        has_fgs = False
+
+        source_flux_cut_mask = np.ones_like(fg_map_hpix, dtype=bool)
+
+        if source_flux_cut is not None:
+            if not isinstance(source_flux_cut, list):
+                source_flux_cut = [source_flux_cut]
+        if flux_cut_freq is not None:
+            if not isinstance(flux_cut_freq, list):
+                flux_cut_freq = [flux_cut_freq]
+        
+        if allfg:
+            print("doing allfg")
+            allfg_temp = self.get_allfg_temp(freq)
+            if source_flux_cut is not None:
+                for flux_cut,cut_freq in zip(source_flux_cut, flux_cut_freq):
+                    if flux_cut is not None:
+                        print("cutting allfg flux > %.2f mJY at %s GHz"%(flux_cut, cut_freq))
+                        flux_density_MJy = self.get_allfg_temp(cut_freq) / get_cib_conversion_factor(cut_freq)
+                        source_flux_cut_mask *= self.get_flux_mask(
+                        flux_density_MJy, flux_cut)
+                    else:
+                        print("no source flux cut for freq %s"%cut_freq)
+                #allfg_temp[~flux_mask] = (allfg_temp[flux_mask]).mean()
+            fg_map_hpix += allfg_temp
+            has_fgs = True
+            
+        if cib:
+            cib_temp = self.get_cib_temp(freq)
+            if source_flux_cut is not None:
+                for flux_cut, cut_freq in zip(source_flux_cut, flux_cut_freq):
+                    if flux_cut is not None:
+                        print(flux_cut, cut_freq)
+                        print("cutting cib flux > %.2f mJY at %s GHz"%(flux_cut, cut_freq))
+                        source_flux_cut_mask *= self.get_cib_flux_mask(cut_freq, flux_cut)
+                    else:
+                        print("no source flux cut for freq %s"%cut_freq)
+                #cib_temp[~cib_flux_mask] = (cib_temp[cib_flux_mask]).mean()
+            fg_map_hpix += cib_temp
+            has_fgs = True
+
+        if radiops:
+            ps_temp = self.get_radio_ps_temp(freq)
+            if source_flux_cut is not None:
+                for flux_cut,cut_freq in zip(source_flux_cut, flux_cut_freq):
+                    if flux_cut is not None:
+                        print("cutting radio source flux > %.2f mJY at %s GHz"%(flux_cut, cut_freq))
+                        source_flux_cut_mask *= self.get_radio_ps_flux_mask(cut_freq, flux_cut)
+                    else:
+                        print("no source flux cut for freq %s"%cut_freq)
+                #ps_temp *= ps_flux_mask
+            fg_map_hpix += ps_temp
+            has_fgs = True
+
+        if dg_fill_fgs:
+            fg_map_hpix_masked = fg_map_hpix * source_flux_cut_mask
+            fg_map_hpix[~source_flux_cut_mask] = hp.ud_grade(
+                (hp.ud_grade(fg_map_hpix_masked, 512)), self.nside)[~source_flux_cut_mask]
+        else:
+            fg_map_hpix[~source_flux_cut_mask] = fg_map_hpix[source_flux_cut_mask].mean()
+            
+        if tsz:
+            tsz_temp = self.get_tsz_temp(freq)
+            fg_map_hpix += tsz_temp
+            has_fgs = True
+
+        if ksz:
+            ksz_temp = self.get_ksz_temp()
+            fg_map_hpix += ksz_temp
+            has_fgs = True
+
+        if rksz:
+            rksz_temp = self.get_rksz_temp()
+            fg_map_hpix += rksz_temp
+            has_fgs = True
+
+        if has_fgs:
+            print("applying beam to fg map")
+            fg_map_car = reproject.healpix2map(fg_map_hpix, shape, wcs, method="harm")
+            fg_alm = curvedsky.map2alm(fg_map_car, lmax=lmax)
+            fg_alm_beamed = curvedsky.almxfl(fg_alm, bl[:lmax+1])
+            fg_map_car_beamed = enmap.zeros(shape, wcs)
+            curvedsky.alm2map(fg_alm_beamed, fg_map_car_beamed)
+
+        if fg_mask_hpix is not None:
+            #this should be bool type really
+            fg_mask_car = reproject.healpix2map(fg_mask_hpix.astype(bool), shape, wcs, method="spline", order=0)
+        else:
+            fg_mask_car = None
+
+        #Ok we have the foreground map.
+        #We may want to apply either a foreground mask, a survey mask
+        #or subtract a foreground model map. 
+        #These should technically all be performed on the beamed map         
+        if mask_beamed_map or (fg_model_map is not None):
+            print("masking beamed map")
+            if fg_model_map is not None:
+                print("subtracting fg_model_map")
+                fg_map_car_beamed -= fg_model_map
+
+            if fg_mask_car is not None:
+                if survey_mask is not None:
+                    total_mask=fg_mask_car*(survey_mask>0.5)
+                else:
+                    total_mask=fg_mask_car
+                print("filling fg_mask with map mean")
+                mean_val = (fg_map_car_beamed[total_mask]).mean()
+                print("applied fg_mask with fsky:", 
+                      float((fg_mask_car*pixsizemap).sum())/pixsizemap.sum())
+                fg_map_car_beamed[~fg_mask_car] = mean_val
+
+            if survey_mask is not None:
+                fg_map_car_beamed *= survey_mask
+                print("applying survey mask with fsky:",outputs["w1"])
+
+            outputs["fg_map_beamed"] = fg_map_car_beamed
+            fg_alms = curvedsky.almxfl(
+                curvedsky.map2alm(fg_map_beamed, lmax=lmax),
+                1./bl[:lmax+1]
+                )
+        else:
+            raise ValueError("not implemented mask_beamed_map=False")
+
+        if has_fgs:
+            outputs["fg_alms"] = fg_alms
+            outputs["fg_map_beamed"] = fg_map_car
+        else:
+            outputs["fg_alms"] = None
+            outputs["fg_map_beamed"] = None
+        
+        if cmb:
+            if cmb_alms is None:
+                cmb_alms = self.get_cmb_lensed_orig_alms(
+                        lmax=lmax)
+            assert len(cmb_alms)==3
+            
+            cmb_alms_beamed = curvedsky.almxfl(cmb_alms[0], bl)
+            cmb_map_beamed = enmap.zeros(shape, wcs)
+            cmb_map_beamed = curvedsky.alm2map(cmb_alms_beamed, cmb_map)
+            if survey_mask is not None:
+                cmb_map *= survey_mask
+            outputs["cmb_map_beamed"] = cmb_map
+            cmb_alms = curvedsky.almxfl(
+                curvedsky.map2alm(cmb_map_beamed, lmax=lmax),
+                1./bl[:lmax+1]
+                )
+            outputs["cmb_alms"] = cmb_alms
+        else:
+            outputs["cmb_map_beamed"] = None
+            outputs["cmb_alms"] = None
+
+        sky_alms = np.zeros(hp.Alm.getsize(lmax), dtype=np.complex128)
+        sky_map_beamed = enmap.zeros(shape, wcs)
+        if cmb:
+            sky_alms += cmb_alms.astype(np.complex128)
+            sky_map_beamed += cmb_map_beamed
+        if has_fgs:
+            sky_alms += fg_alms.astype(np.complex128)
+            sky_map_beamed += fg_map_car_beamed
+
+        outputs["sky_map_beamed"] = sky_map        
+        outputs["sky_alms"] = sky_alms
+        return outputs
     
     def get_sky(self, freq_label, cmb=True, cib=False, tsz=False,
                 ksz=False, rksz=False, radiops=False, allfg=False,
@@ -1294,7 +1500,6 @@ class WebSky(CMBSky):
             freq = freq_label
         cib_map = hp.read_map(
             self.cib_map_file_name(freq=freq))
-        #return cib_map*CONVERSION_FACTORS['CIB'][self.fmt_freq(freq)]
         return cib_map * get_cib_conversion_factor(freq)
 
     def get_radio_ps_temp(self, freq_label):

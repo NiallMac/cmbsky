@@ -117,19 +117,6 @@ def get_cl_fg_smooth(alm1, alm2=None, n=20):
     cl_out[-n:] = cl[-n:]
     return cl_out
 
-"""
-def get_cl_fg_smooth(alms, alm2=None):
-    cl = curvedsky.alm2cl(alms, alm2=alm2)
-    l = np.arange(len(cl))
-    d = l*(l+1)*cl
-    #smooth with savgol
-    d_smooth = savgol_filter(d, 51, 2)
-    #if there's still negative values, set them
-    #to zero
-    d_smooth[d_smooth<0.] = 0.
-    return np.where(
-        l>0,d_smooth/l/(l+1),0.)
-"""
 
 def get_disable_mpi():
     try:
@@ -245,7 +232,7 @@ def write_beam_real(bl, filename,
             f.write("%.6f %.6f\n"%(t,b))
     print("wrote real-space beam to %s"%filename)
 
-def cib_sed(freq_GHz, lmax=None, beta=1.2, T_cib=24.):
+def cib_sed(freq_GHz, lmax=None, beta=1.2, T_cib=24., freq0=145.*1.e9):
     freq = float(freq_GHz)*1.e9
     x = h*freq / kb / T_cmb
     #print(x)
@@ -253,10 +240,10 @@ def cib_sed(freq_GHz, lmax=None, beta=1.2, T_cib=24.):
     #print(dBdT)
     x_cib = h*freq / kb / T_cib
     #print(x_cib)
-    return freq**(3+beta) / (np.exp(x_cib) - 1) / dBdT
+    return (freq/freq0)**(3+beta) / (np.exp(x_cib) - 1) / dBdT
 
 def response_fnc_cib(qid, lmax=None):
-    return cib_sed(qid)/cib_sed(145.)
+    return cib_sed(qid)
 
 def response_fnc_cmb(qid,lmax=None):
     return 1.
@@ -274,11 +261,10 @@ def cibdbeta_sed(freq_GHz, freq0=145.*1.e9, beta=1.2, T_cib=24., lmax=None):
     x = h*freq / kb / T_cmb
     dBdT = 2*h * freq**3 * x * np.exp(x) / c**2 / T_cmb / (np.exp(x)-1)**2
     x_cib = h*freq / kb / T_cib
-    
     return np.log(freq/freq0) * (freq/freq0)**(3+beta) / (np.exp(x_cib) - 1 ) / dBdT
 
 def response_fnc_cibdbeta(freq_GHz, lmax=None):
-    return cibdbeta_sed(freq_GHz) / cibdbeta_sed(145.)
+    return cibdbeta_sed(freq_GHz)  
 
 def response_fnc_tsz_wpassband(qid, lmax=None):
     print("including passband in tSZ response function")
@@ -330,6 +316,98 @@ def get_cmb_alm_unlensed(i,iset,path=config['signal_path']):
     istr = str(i).zfill(5)
     fname = path + "fullskyUnlensedCMB_alm_set%s_%s.fits" % (sstr,istr)
     return hp.read_alm(fname,hdu=(1,2,3))
+
+def simNoiseMap(shape, noiseLevel, wcs = None, lKnee = None, alpha = -3, noiseMode = 'perPixel', seed=None):
+    """Generate a simulated noise map. This may contain just white noise, or optionally a 1/f noise component
+    can be generated.
+
+    Args:
+        shape (:obj:`tuple`): A tuple describing the map (numpy array) shape in pixels (height, width).
+        noiseLevel (:obj:`numpy.ndarray` or float): If a single number, this is taken as sigma (in map units,
+            usually uK) for generating white noise that is added across the whole map. Alternatively, an array
+            with the same dimensions as shape may be used, specifying sigma (in map units) per corresponding
+            pixel. Noise will only be added where non-zero values appear in noiseLevel.
+        wcs (:obj:`astWCS.WCS`, optional): WCS corresponding to the map shape.
+        lKnee (:obj:`float`, optional): If given, 1/f noise will be generated using the power spectrum
+            N_l = (1 + l/lknee)^-alpha) - see Appendix A of MacCrann et al. 2023.
+        alpha (:obj:`float`, optional): Power-law exponent in the power spectrum used for generating 1/f noise. Has
+            no effect unless lKnee is also given.
+        noiseMode(:obj:`str`, optional): Either 'perPixel', or 'perSquareArcmin' - if the latter, constant noise in terms
+            of surface brightness will be added (accounts for varying pixel scale, if present - which requires
+            `wcs` to be supplied).
+
+    Returns:
+        A map (:obj:`numpy.ndarray`)
+
+    """
+
+    rng = np.random.default_rng(seed=seed)
+
+    assert(noiseMode in ['perPixel', 'perSquareArcmin'])
+    if noiseMode == 'perSquareArcmin' and lKnee is not None:
+        raise Exception("Adding 1/f noise when noiseMode != 'perPixel' is not supported yet")
+    if noiseMode == 'perSquareArcmin' and type(noiseLevel) == np.ndarray:
+        raise Exception("noiseLevel is a map - this is only currently supported if noiseMode = 'perPixel' (noiseMode = 'perSquareArcmin' given)")
+
+    if lKnee is None:
+        # White noise only
+        randMap=np.zeros(shape)
+        generatedNoise=np.zeros(randMap.shape)
+        if type(noiseLevel) == np.ndarray:
+            mask=np.nonzero(noiseLevel)
+            generatedNoise[mask]=np.random.normal(0, noiseLevel[mask], noiseLevel[mask].shape)
+        else:
+            if noiseLevel > 0:
+                if noiseMode == 'perPixel':
+                    generatedNoise=rng.normal(0, noiseLevel, randMap.shape)
+                else:
+                    arcmin2Map=getPixelAreaArcmin2Map(shape, wcs)
+                    generatedNoise=rng.normal(0, noiseLevel/arcmin2Map, randMap.shape)
+        randMap=randMap+generatedNoise
+
+    else:
+        # 1/f noise + white noise, using Niall's routines
+        mlmax=6000 # following config in Niall's code, could be made a parameter
+        mlmax=20000
+        if wcs is None:
+            raise Exception("wcs is None - need to supply a wcs to generate a noise map with 1/f noise included.")
+        if type(noiseLevel) == np.ndarray:
+            mask=noiseLevel > 1e-07
+            ivarMap=np.zeros(shape)
+            ivarMap[mask]=1/noiseLevel[mask]**2
+            ivarMap=enmap.enmap(ivarMap, wcs.AWCS)
+        else:
+            ivarMap=enmap.enmap(np.ones(shape)*(1/noiseLevel**2), wcs.AWCS)
+
+        def _mod_noise_map(ivar, Nl):
+            map1 = enmap.rand_gauss(ivar.shape, ivar.wcs)
+            lmax = len(Nl)-1
+            ainfo = curvedsky.alm_info(lmax)
+            alm = curvedsky.map2alm(map1, ainfo=ainfo)
+            map2 = curvedsky.alm2map(alm, np.zeros_like(map1))
+            map1 -= map2
+            ainfo.lmul(alm, Nl**0.5, alm)
+            map2 = curvedsky.alm2map(alm, np.zeros_like(map1))
+            map1 += map2
+            map1 *= ivar**-0.5
+            ivar_nonzero = ivar>0.
+            ivar_median = np.median(ivar[ivar_nonzero])
+            valid_ivar = ivar_nonzero*(ivar>ivar_median/1.e6)
+            map1[~(valid_ivar)] = 0.
+            return map1
+
+        assert np.all(np.isfinite(ivarMap))
+        shape, wcs=ivarMap.shape, ivarMap.wcs
+        ells = np.arange(mlmax+1)
+        Nl_atm = (lKnee/ells)**-alpha + 1
+        Nl_atm[~np.isfinite(Nl_atm)] = 0.
+        #test removing large scales
+        Nl_atm[ells<50] = 0.
+        assert np.all(np.isfinite(Nl_atm))
+        randMap = _mod_noise_map(ivarMap, Nl_atm)
+        assert np.all(np.isfinite(randMap))
+
+    return randMap
 
 def main():
     
@@ -718,14 +796,13 @@ def main():
             #if we're adding noise in map space
             #or saving the maps.
             if (not config.disable_noise) or (config.save_maps):
-
                 cmb_alms_beamed = curvedsky.almxfl(cmb_alms, bl)
                 sky_alms_beamed = curvedsky.almxfl(sky_alms, bl)
                 fg_alms_beamed = curvedsky.almxfl(fg_alms, bl)
 
             #get Nl
             Nl_beamed = None #Nl_beamed is the noise power of the beam-convolved map
-            Nl = None
+            Nl = None #Nl is the noise power of the beam-deconolved map
             if config.Nl_files is not None:
                 Nl = np.load(config.Nl_files[ifreq])[:config.mlmax+1]
             else:
@@ -748,8 +825,13 @@ def main():
                 Cl_dict["Nltt_%s"%freq] = Nl
                 Cl_dict["Nlee_%s"%freq] = 2*Nl
                 Cl_dict["Nlbb_%s"%freq] = 2*Nl
-            
+
+            sky_map = None
+            fg_map = None
+            noise_map = None
+
             if (not config.disable_noise):
+                #then we generate noise
                 if config.noise_seed is None:
                     if cmb_seed is not None:
                         print("setting noise seed equal to cmb_seed*1000+ifreq")
@@ -764,10 +846,12 @@ def main():
                     else:
                         noise_seed = config.noise_seed + ifreq
 
-                if (config.noise_from_ivar): 
-
-                    #If we've provided and ivar map, read it in
-                    if config.noise_from_ivar is not None:
+                #Do we generate the noise in map or alm space? 
+                #If we are saving maps, applying a survey mask,
+                #or using the ivar map to generate noise, we need
+                #to do the former.
+                if (config.save_maps or (survey_mask is not None) or (config.noise_from_ivar is not None)):
+                    if (config.noise_from_ivar is not None): 
                         print("generating noise from ivar file %s"%config.noise_from_ivar[ifreq]
                               )
                         ivar_map = enmap.read_map(
@@ -778,13 +862,7 @@ def main():
                    
                         assert np.all(np.isfinite(ivar_map))
                         shape, wcs = ivar_map.shape, ivar_map.wcs
-                        sky_map = alm2map(sky_alms_beamed, enmap.zeros(shape=shape, wcs=wcs))
-                        fg_map = alm2map(fg_alms_beamed, enmap.zeros(shape=shape, wcs=wcs))
 
-                        if survey_mask is not None:
-                            sky_map *= survey_mask
-                            fg_map *= survey_mask
-                        
                         if config.noise_lknee is None:
                             rng = np.random.default_rng(
                                 seed=noise_seed)
@@ -834,92 +912,98 @@ def main():
                             assert np.all(np.isfinite(Nl_atm))
                             noise_map = mod_noise_map(ivar_map, Nl_atm)
                             assert np.all(np.isfinite(noise_map))
+    
+                    else:
+                        if survey_mask is not None:
+                            shape, wcs = survey_mask.shape, survey_mask.wcs
+                        else:
+                            shape, wcs = enmap.fullsky_geometry(res=config.res * utils.arcmin,
+                                             proj='car')
+    
+                        """
+                        #Noise model. N_red in muK^2s and noise_sigma in muKarcmin
+                        ells = np.arange(config.mlmax+1)
+                        if config.noise_lknee is not None:
+                            if config.N_red[ifreq] is None:
+    
+                                Nl_white = (config.noise_sigma[ifreq] * np.pi/180./60.)**2
+                                Nl_beamed = Nl_white * (
+                                    1 + (config.noise_lknee[ifreq]/ells)**-config.noise_alpha[ifreq]
+                                )
+                            else:     
+                                Nl_beamed = ( config.N_red[ifreq] * (config.noise_lknee[ifreq]/ells)**-config.noise_alpha[ifreq]
+                                  + (config.noise_sigma[ifreq] * np.pi/180./60.)**2 )
+                        else:
+                            Nl_beamed = (config.noise_sigma[ifreq] * np.pi/180./60.)**2
+                        Nl = Nl_beamed / bl**2
+                        """
+                        noise_map = enmap.rand_map(shape, wcs, Nl_beamed, seed=noise_seed)
 
-                    """
-                    #otherwise, generate Gaussian noise map
-                    elif config.Nl_files is not None:
-                        raise NotImplementedError("not yet implemented drawing noise from N(l)")
-                        assert config.noise_from_ivar is None
-                        res = config.res*utils.arcmin
-                        shape,wcs = enmap.fullsky_geometry(res=res,
-                                                 proj='car')
-                        Nl_file_freq = config.Nl_files[ifreq]
-                        print("reading N(l)s from %s"%config.Nl_files[ifreq])
-                        Nl_data_from_file = np.load(Nl_file_freq)
-                        #read beam-deconvolved noise from file
-                        Nltt_beam_deconvolved = Nl_data_from_file["Nl_tt"]
-                        #read beam and conolve noise 
-                        Nltt = (Nltt_beam_deconvolved * bl**2)[:mlmax+1]
-                        noise_map_beamed = enmap.rand_map(shape, wcs, Nltt,
-                                                   seed=noise_seed)
-                    """
+                    if survey_mask is not None:
+                        noise_map *= survey_mask
+
+                    #Ok, so we got the noise map. Also get noise alms
+                    noise_alms_beamed = curvedsky.map2alm(noise_map, lmax=config.lmax_out)
 
                 else:
-                    if survey_mask is not None:
-                        shape, wcs = survey_mask.shape, survey_mask.wcs
-                    else:
-                        shape, wcs = enmap.fullsky_geometry(res=config.res * utils.arcmin,
-                                         proj='car')
+                    #just generate noise alms directly and add to sky
+                    noise_alms_beamed = curvedsky.rand_alm(Nl)
+                
+                noise_alms = curvedsky.almxfl(noise_alms, 1./bl)
+                
+            else:
+                noise_map = None
+                noise_alms = None
+
+            #Ok, we got the noise. Now need to generate outputs to save
+            #If we are saving maps, we need to go to map space. If we 
+            if (config.save_maps):
+                sky_map = alm2map(sky_alms_beamed, enmap.zeros(shape=shape, wcs=wcs))
+                if noise_map is not None:
+                    sky_map += noise_map
+                    
+                fg_map = alm2map(fg_alms_beamed, enmap.zeros(shape=shape, wcs=wcs)) 
+                
+                if survey_mask is not None:
+                    sky_map *= survey_mask
+                    fg_map *= survey_mask              
+
+            
+
+
+            
 
                     sky_map = alm2map(sky_alms_beamed, enmap.zeros(shape=shape, wcs=wcs))
                     fg_map = alm2map(fg_alms_beamed, enmap.zeros(shape=shape, wcs=wcs))
                     if survey_mask is not None:
                         sky_map *= survey_mask
                         fg_map *= survey_mask
+                    sky_map += noise_map
+                    
+                    #get noise power for plot
+                    noise_alm_obs = curvedsky.map2alm(noise_map, lmax=config.lmax_out)
+    
+                    Nl_obs = curvedsky.alm2cl(noise_alm_obs) / wfacs["w2"] / bl[:config.lmax_out+1]**2 #observed, beam-deconvolved noise
+                    if Nl is None:
+                        Nl = Nl_obs
 
-                    """
-                    #Noise model. N_red in muK^2s and noise_sigma in muKarcmin
-                    ells = np.arange(config.mlmax+1)
-                    if config.noise_lknee is not None:
-                        if config.N_red[ifreq] is None:
-
-                            Nl_white = (config.noise_sigma[ifreq] * np.pi/180./60.)**2
-                            Nl_beamed = Nl_white * (
-                                1 + (config.noise_lknee[ifreq]/ells)**-config.noise_alpha[ifreq]
-                            )
-                        else:     
-                            Nl_beamed = ( config.N_red[ifreq] * (config.noise_lknee[ifreq]/ells)**-config.noise_alpha[ifreq]
-                              + (config.noise_sigma[ifreq] * np.pi/180./60.)**2 )
-                    else:
-                        Nl_beamed = (config.noise_sigma[ifreq] * np.pi/180./60.)**2
-                    Nl = Nl_beamed / bl**2
-                    """
-                    noise_map = enmap.rand_map(shape, wcs, Nl_beamed, seed=noise_seed)
-
-                if survey_mask is not None:
-                    noise_map *= survey_mask
-
-                #get noise power for plot
-                noise_alm_obs = curvedsky.map2alm(noise_map, lmax=config.lmax_out)
-
-                Nl_obs = curvedsky.alm2cl(noise_alm_obs) / wfacs["w2"] / bl[:config.lmax_out+1]**2 #observed, beam-deconvolved noise
-                if Nl is None:
-                    Nl = Nl_obs
-                
-                Cl_dict["Nltt_%s"%freq] = Nl[:config.lmax_out+1]
-                Cl_dict["Nlee_%s"%freq] = 2*Nl[:config.lmax_out+1]
-                Cl_dict["Nlbb_%s"%freq] = 2*Nl[:config.lmax_out+1]
-                ax.plot(binner.bin_mids, 
-                        binner.bin_mids**2 * binner(Nl_obs) / 2/np.pi, "--", color="C%d"%ifreq, label=r"%s $N_l$"%freq)
-                
-                sky_map += noise_map
-                
-                #deconcolve and save alms
-                sky_alms_beamed = map2alm(
-                            sky_map, lmax=config.mlmax,)
-                sky_alms = curvedsky.almxfl(sky_alms_beamed, 1./bl)
-                
-                if config.save_maps:
-                    #cmb_map = enmap.zeros(shape=shape, wcs=wcs)
-                    #alm2map(cmb_alms_beamed, cmb_map)
+                    sky_map += noise_map
+                    
+                    #deconcolve and save alms
+                    sky_alms_beamed = map2alm(
+                                sky_map, lmax=config.mlmax,)
+                    sky_alms = curvedsky.almxfl(sky_alms_beamed, 1./bl)
+                    
+                    
                     fg_map = enmap.zeros(shape=shape, wcs=wcs)
                     alm2map(fg_alms_beamed, fg_map)
 
-                    sky_map.write(opj(cmb_seed_output_dir,
-                                      "sky_map_%s.fits"%freq
-                                      ))
+                    if config.save_maps:
+                        sky_map.write(opj(cmb_seed_output_dir,
+                                          "sky_map_%s.fits"%freq
+                                          ))
                     print("sky_map.shape, sky_map.wcs",sky_map.shape, sky_map.wcs)
-                    if config.save_fgs_only:
+                    if config.save_fg_maps:
                         fg_map.write(opj(cmb_seed_output_dir,
                                       "fg_map_%s.fits"%freq
                                       ))
@@ -927,10 +1011,7 @@ def main():
                         if not config.disable_noise:
                             noise_map.write(opj(cmb_seed_output_dir,
                                       "noise_map_%s.fits"%freq
-                                      ))
-
-                    
-                        
+                                      ))                        
                         
                             
                     if config.noise_from_ivar is None:
@@ -940,8 +1021,30 @@ def main():
                     ivar_map.write(opj(cmb_seed_output_dir,
                                        "ivar_map_%s.fits"%freq
                     ))
+                    
+                else:
+                    #otherwise, we 
+                    if sky_map is None:
+                        #save_maps is False so can just generate noise alms
+                        #but what about survey mask? 
+                        #Draw Gaussian noise
+                        noise_alms = curvedsky.rand_alm(Nl) #beam deconolved noise map
+                        Nl_obs = curvedsky.alm2cl(noise_alms) / wfacs["w2"]
+                        sky_alms_beamed += noise_alms
+                        sky_alms = curvedsky.alm2cl(sky_alms_beamed, 1./bl)
+                    else:
+                        sky_alms = curvedsky.map2alm(sky_map, lmax=config.lmax_out)
+                        fg_alms = curvedsky.map2alm(fg_map, lmax=config.lmax_out)
+                        noise_alms
 
-                                
+                
+                Cl_dict["Nltt_%s"%freq] = Nl[:config.lmax_out+1]
+                Cl_dict["Nlee_%s"%freq] = 2*Nl[:config.lmax_out+1]
+                Cl_dict["Nlbb_%s"%freq] = 2*Nl[:config.lmax_out+1]
+                ax.plot(binner.bin_mids, 
+                        binner.bin_mids**2 * binner(Nl_obs) / 2/np.pi, "--", color="C%d"%ifreq, label=r"%s $N_l$"%freq)
+            
+                
                 if config.beam_from_file is not None:
                     beam_file_name = opj(cmb_seed_output_dir,
                                          "beam_%s.txt"%freq
@@ -970,9 +1073,7 @@ def main():
                         for x, r in zip(xRange, resp):
                             f.write("%.6f %.6e\n" % (x, r))
                     
-            else:
-                print("adding noise disabled")
-
+                
             if config.save_survey_mask:
                 if (icmb==0 and ifreq==0):
                     print("saving survey mask")
@@ -982,10 +1083,22 @@ def main():
                     #save_fits(opj(output_dir, "survey_mask_fornemo.fits"),
                     #          survey_mask,
                     #          compression_type="PLIO_1")
-                            
-                    survey_mask.write(
-                        opj(output_dir, 'survey_mask.fits')
+                    if config.save_survey_mask:
+                        survey_mask.write(
+                            opj(output_dir, 'survey_mask.fits')
                             )
+            
+
+
+                
+
+                    
+                    
+                    
+                
+                print("adding noise disabled")
+
+
                 
             #save alms
             if not config.save_hilc_maps:
@@ -1004,7 +1117,7 @@ def main():
                 if config.save_alms:
                     hp.fitsfunc.write_alm(
                         opj(cmb_seed_output_dir,
-                            "sky_nonoise_alms_%s.fits"%freq),
+                            "sky_alms_%s.fits"%freq),
                         change_alm_lmax(sky_alms, config.lmax_out),
                         overwrite=True
                     )
@@ -1039,30 +1152,22 @@ def main():
                         )
                 """
                 
-            if not config.disable_noise:
-                if not config.save_fgs_only:
-                    if config.save_alms:
-                        hp.fitsfunc.write_alm(
-                            opj(cmb_seed_output_dir,
-                                "sky_alms_%s.fits"%freq),
-                            change_alm_lmax(sky_alms, config.lmax_out),
-                            overwrite=True
-                        )
+            if not config.save_fgs_only:
+                if config.save_alms:
+                    hp.fitsfunc.write_alm(
+                        opj(cmb_seed_output_dir,
+                            "sky_alms_%s.fits"%freq),
+                        change_alm_lmax(sky_alms, config.lmax_out),
+                        overwrite=True
+                    )
 
 
-            #save total Cl
+            #save Cls
             cl_fg = get_cl_fg_smooth(fg_alms) / wfacs["w2"]
             print("correcting cl_fg by w2: %.2f"%wfacs['w2'])
-
             Cl_dict["Clfg_%s"%freq] = cl_fg[:cl_lmax+1].copy()
             
-            #cl_total = get_cl_fg_smooth(sky_alms) / wfacs["w2"]
-            #Cl_dict["Cltt_total_%s"%freq] = (
-            #    cl_total
-            #    )
-            
             ells = np.arange(cl_lmax+1)
-
             Cl_dict["Nltt_%s"%freq] = Nl[:cl_lmax+1]
             Cl_dict["Nlee_%s"%freq] = 2*Nl[:cl_lmax+1]
             Cl_dict["Nlbb_%s"%freq] = 2*Nl[:cl_lmax+1]
@@ -1192,10 +1297,10 @@ def main():
             for qid, freq_ind in zip(qids, freq_inds):
                 hilc.alms_T[qid] = curvedsky.almxfl(fg_alms_list[freq_ind],
                                                     target_beam)
-
-            if config.save_hilc_maps:
-                sky_hilc.alms_T[qid] = curvedsky.almxfl(sky_alms_list[freq_ind],
-                                                    target_beam)
+            if not config.save_fgs_only:
+                for qid, freq_ind in zip(qids, freq_inds):
+                    sky_hilc.alms_T[qid] = curvedsky.almxfl(sky_alms_list[freq_ind],
+                                                        target_beam)
             #Now get covariance. For this we need
             #noise Cls, cmb cls, and foreground cls.
             #ignore cmb x foreground correlations
@@ -1226,11 +1331,11 @@ def main():
                     nl_tt_j = Cl_dict["Nltt_%s"%freq_j]
                     #bl_j = maps.gauss_beam(
                     #    ells, config.beam_fwhm[freq_ind_j])
-                    cl_fg = get_cl_fg_smooth(fg_alms_list[freq_ind_i],
+                    cl_fg_ij = get_cl_fg_smooth(fg_alms_list[freq_ind_i],
                                           alm2=fg_alms_list[freq_ind_j])
-                    cl_fg /= wfacs["w2"]
+                    cl_fg_ij /= wfacs["w2"]
                         
-                    total_cl = cmb_cl_nonoise['TT'][:cl_lmax+1] + cl_fg[:cl_lmax+1]
+                    total_cl = cmb_cl_nonoise['TT'][:cl_lmax+1] + cl_fg_ij[:cl_lmax+1]
                     if i==j:
                         total_cl += nl_tt_i[:cl_lmax+1]
                     Cl_dict["Cltt_total_%s-%s"%(freq_i, freq_j)] = total_cl
@@ -1256,7 +1361,7 @@ def main():
                         hilc.covMat[:100,i,j] = 0.
                         hilc.covMat[:100,j,i] = 0.
 
-            if config.save_hilc_maps:
+            if not config.save_fgs_only:
                 sky_hilc.covMat = hilc.covMat.copy()
 
                         
@@ -1308,16 +1413,25 @@ def main():
                         overwrite=True
                         )
 
-                if config.save_hilc_maps:
-                    m_hilc = enmap.zeros(shape, wcs)
+                if not config.save_fgs_only:
                     ilc_sky_alms_deproj_beamed = sky_hilc.apply_ilc_deproj(target_response_fnc, response_fncs)
-                    curvedsky.alm2map(ilc_sky_alms_deproj_beamed, m_hilc)
-                    m.write_map(
-                        opj(cmb_seed_output_dir,
-                            "fg_nonoise_alms_%s.fits"%label),
-                        ilc_fg_alms_deproj,
-                        overwrite=True
-                    )
+                    if config.save_alms:
+                        ilc_sky_alms_deproj = hp.almxfl(ilc_sky_alms_deproj_beamed, 1./target_beam)
+                        hp.fitsfunc.write_alm(
+                            opj(cmb_seed_output_dir,
+                                "sky_alms_%s.fits"%label),
+                            ilc_sky_alms_deproj,
+                            overwrite=True
+                            )
+                    if config.save_hilc_maps:
+                        m_hilc = enmap.zeros(shape, wcs)
+                        curvedsky.alm2map(ilc_sky_alms_deproj_beamed, m_hilc)
+                        m.write_map(
+                            opj(cmb_seed_output_dir,
+                                "fg_nonoise_alms_%s.fits"%label),
+                            ilc_fg_alms_deproj,
+                            overwrite=True
+                        )
 
             print("labels:",labels)
                     
