@@ -70,7 +70,80 @@ def flux_density_to_temp(freq):
     return (1.05e3 * (np.exp(x)-1)**2 *
             np.exp(-x) * (freq / 100)**-4)
 
+#from orphics.maps
+def get_psizemap(shape,wcs):
+    """
+    Return map of pixel areas in radians for a cylindrical map.
+    Contrast with enmap.pixsizemap which is not specific to cylindrical
+    maps but is not accurate near the poles at the time of this writing.
+    """
+    dra, ddec = wcs.wcs.cdelt*utils.degree
+    dec = enmap.posmap([shape[-2],1],wcs)[0,:,0]
+    area = np.abs(dra*(np.sin(np.minimum(np.pi/2.,dec+ddec/2))-np.sin(np.maximum(-np.pi/2.,dec-ddec/2))))
+    Nx = shape[-1]
+    return enmap.ndmap(area[...,None].repeat(Nx,axis=-1),wcs)
+
+#from orphics.maps
+def get_ivar(shape,wcs,noise_muK_arcmin):
+    ipsizemap = get_psizemap(shape,wcs)
+    pmap = ipsizemap*((180.*60./np.pi)**2.)
+    return pmap/noise_muK_arcmin**2.
+
+def sim_noise_map(shape, wcs, noise_sigma_arcmin2=None, ivar_map=None, lknee=None, alpha=-3, lmin=100, lmax=20000,
+                  seed = None, mask=None):
     
+    rng = np.random.default_rng(seed)
+
+    if ivar_map is None:
+        ivar_map = get_ivar(shape, wcs, noise_sigma_arcmin2)
+        valid_ivar = None
+    else:
+        ivar_nonzero = ivar_map>0.
+        ivar_median = np.median(ivar_map[ivar_nonzero])
+        valid_ivar = ivar_nonzero * (ivar_map>ivar_median/1.e9)
+
+    if lknee is None:
+        #just draw noise from ivar_map 
+        if valid_ivar is not None:
+            noise_map = rng.standard_normal(shape)[valid_ivar] / np.sqrt(ivar_map[valid_ivar])
+        else:
+            noise_map = rng.standard_normal(shape) / np.sqrt(ivar_map)
+
+    else:
+        def _mod_noise_map(ivar, Nl):
+            map1 = enmap.rand_gauss(ivar.shape, ivar.wcs)
+            lmax = len(Nl)-1
+            ainfo = curvedsky.alm_info(lmax)
+            alm = curvedsky.map2alm(map1, ainfo=ainfo)
+            map2 = curvedsky.alm2map(alm, np.zeros_like(map1))
+            map1 -= map2
+            ainfo.lmul(alm, Nl**0.5, alm)
+            map2 = curvedsky.alm2map(alm, np.zeros_like(map1))
+            map1 += map2
+            map1 *= ivar**-0.5
+            #ivar_nonzero = ivar>0.
+            #ivar_median = np.median(ivar[ivar_nonzero])
+            #valid_ivar = ivar_nonzero*(ivar>ivar_median/1.e9)
+            #map1[~(valid_ivar)] = 0.
+            return map1
+        
+        assert np.all(np.isfinite(ivar_map))
+        ells = np.arange(lmax+1)
+        Nl_atm = (lknee/ells)**-alpha + 1
+        Nl_atm[~np.isfinite(Nl_atm)] = 0.
+        if lmin is not None: 
+            Nl_atm[ells<lmin] = 0.
+        assert np.all(np.isfinite(Nl_atm))
+        noise_map = _mod_noise_map(ivar_map, Nl_atm)
+        if valid_ivar is not None:
+            noise_map[~(valid_ivar)] = 0.
+        assert np.all(np.isfinite(noise_map))
+        
+    if mask is not None:
+        noise_map *= mask
+    assert np.all(np.isfinite(noise_map))
+    return noise_map, ivar_map
+
 class CMBSky(object):
     def __init__(self, data_dir):
         self.data_dir = data_dir
@@ -234,7 +307,7 @@ class CMBSky(object):
             ps_flux_density, flux_cut)
         return ps_flux_mask
     
-    def get_fg_mask(self, halo_mask_fgs=False, mmin=1.e+15, zmax=4.,
+    def get_fg_mask(self, halo_mask_fgs=False, mmin=None, zmax=4.,
                     halo_mask_radius=10.,
                     cib_flux_cut=None, flux_cut_freq=None,
                     radiops_flux_cut=None, nemo_mask_fgs=False,
@@ -608,10 +681,10 @@ class CMBSky(object):
                     if flux_cut is not None:
                         print(flux_cut, cut_freq)
                         print("cutting cib flux > %.2f mJY at %s GHz"%(flux_cut, cut_freq))
-                        source_flux_cut_mask *= self.get_cib_flux_mask(cut_freq, flux_cut)
+                        cib_source_mask = self.get_cib_flux_mask(cut_freq, flux_cut)
                     else:
                         print("no source flux cut for freq %s"%cut_freq)
-                #cib_temp[~cib_flux_mask] = (cib_temp[cib_flux_mask]).mean()
+                cib_temp[cib_source_mask] = 0.
             fg_map += cib_temp
             has_fgs = True
 
@@ -621,19 +694,20 @@ class CMBSky(object):
                 for flux_cut,cut_freq in zip(source_flux_cut, flux_cut_freq):
                     if flux_cut is not None:
                         print("cutting radio source flux > %.2f mJY at %s GHz"%(flux_cut, cut_freq))
-                        source_flux_cut_mask *= self.get_radio_ps_flux_mask(cut_freq, flux_cut)
+                        ps_source_mask = self.get_radio_ps_flux_mask(cut_freq, flux_cut)
                     else:
                         print("no source flux cut for freq %s"%cut_freq)
-                #ps_temp *= ps_flux_mask
+                ps_temp[ps_source_mask] = 0.
             fg_map += ps_temp
             has_fgs = True
 
+        #total mask
         if dg_fill_fgs:
-            fg_map_masked = fg_map * source_flux_cut_mask
-            fg_map[~source_flux_cut_mask] = hp.ud_grade(
-                (hp.ud_grade(fg_map_masked, 512)), self.nside)[~source_flux_cut_mask]
+            fg_map_masked = fg_map * fg_mask
+            fg_map[~fg_mask] = hp.ud_grade(
+                (hp.ud_grade(fg_map_masked, 512)), self.nside)[~fg_mask]
         else:
-            fg_map[~source_flux_cut_mask] = fg_map[source_flux_cut_mask].mean()
+            fg_map[~fg_mask] = fg_map[fg_mask].mean()
             
         if tsz:
             tsz_temp = self.get_tsz_temp(freq)
@@ -650,6 +724,10 @@ class CMBSky(object):
             fg_map += rksz_temp
             has_fgs = True
 
+        total_mask = fg_mask.copy()
+        if survey_mask_hpix is not None:
+            total_mask *= (survey_mask_hpix>0.5)
+        
         if mask_beamed_map or (fg_model_map is not None):
             print("masking beamed map")
             print("applying beam")
@@ -665,18 +743,17 @@ class CMBSky(object):
                 fg_map_beamed -= fg_model_map_hpix
 
             if fg_mask is not None:
-                if survey_mask_hpix is not None:
-                    total_mask=fg_mask*(survey_mask_hpix>0.5)
+                if mean_fill_fgs:
+                    print("filling fg_mask with map mean")
+                    mean_val = (fg_map_beamed[total_mask]).mean()
+                    #fg_map_beamed -= mean_val
+                    #mean_val = (fg_map_beamed[total_mask]).mean()
+                    #print("mean filling map with value:", mean_val)
+                    #print("median =", np.median(fg_map_beamed[total_mask]))
+                    print("applied fg_mask with fsky:", float(fg_mask.sum())/len(fg_mask))
+                    fg_map_beamed[~fg_mask] = mean_val
                 else:
-                    total_mask=fg_mask
-                print("filling fg_mask with map mean")
-                mean_val = (fg_map_beamed[total_mask]).mean()
-                #fg_map_beamed -= mean_val
-                #mean_val = (fg_map_beamed[total_mask]).mean()
-                #print("mean filling map with value:", mean_val)
-                #print("median =", np.median(fg_map_beamed[total_mask]))
-                print("applied fg_mask with fsky:", float(fg_mask.sum())/len(fg_mask))
-                fg_map_beamed[~fg_mask] = mean_val
+                    fg_map_beamed[~fg_mask] = 0.
 
             if survey_mask_hpix is not None:
                 print("applying survey_mask_hpix")
@@ -714,17 +791,17 @@ class CMBSky(object):
                     outputs["fg_map_fill_value"] = fg_map_fill_value
                 elif dg_fill_fgs:
                     print("downgrade-filling fg mask")
-                    fg_map_zero_masked = fg_map * fg_mask.astype(int)
+                    fg_map_zero_masked = fg_map * fg_mask.astype(float)
                     fg_map_zero_masked_dg = hp.ud_grade(fg_map_zero_masked, 512)
                     fg_map_masked = fg_map.copy()
                     mask_inds = np.where(~fg_mask)[0]
                     fg_map_masked[mask_inds] = (hp.ud_grade(fg_map_zero_masked_dg, self.nside))[mask_inds]
                 else:
-                    fg_map_masked = fg_map * fg_mask.astype(int)
+                    fg_map_masked = fg_map * total_mask
                     outputs["fg_map_fill_value"] = 0.
-                    print("fg_map_masked.dtype, survey_mask_hpix.dtype:")
-                    print(fg_map_masked.dtype, survey_mask_hpix.dtype)
-                    fg_map_masked *= survey_mask_hpix
+                    #print("fg_map_masked.dtype, survey_mask_hpix.dtype:")
+                    #print(fg_map_masked.dtype, survey_mask_hpix.dtype)
+                    
                 fg_alms = hp.map2alm(fg_map_masked, lmax=lmax)
                 #outputs["fg_masked_alms"] = fg_masked_alms
                 outputs["fg_mask"] = fg_mask
@@ -1238,7 +1315,7 @@ class WebSky(CMBSky):
         halodata[:,6] = 4.0/3*np.pi * halodata[:,6]**3 * rho_mean        
         
         # cut mass range
-        print(mmin)
+        print(mmin, type(mmin))
         if mmin > 0 or mmax < np.inf:
             dm = (halodata[:,6] > mmin) & (halodata[:,6] < mmax) 
             halodata = halodata[dm]

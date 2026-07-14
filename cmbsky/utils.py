@@ -32,6 +32,17 @@ class ClBinner(object):
             cl_binned[i] = np.average(cl[use], weights=w[use])
         return cl_binned
 
+    def bin_errorbars(self, sigmas):
+        #Var(binned_cl) = \sum_{L1 < L < L2} w_L^2 sigma_L^2 / (\sum_{L1 < L < L2} w_L^2)
+        L = np.arange(len(sigmas)).astype(int)
+        var_binned_cl = np.zeros(self.nbin)
+        w = 2*L+1
+        for i in range(self.nbin):
+            use = (L>=self.bin_lims[i])*(L<self.bin_lims[i+1])
+            var_binned_cl[i] = (w[use]**2 * sigmas[use]**2).sum() / ((w[use]).sum())**2
+        return np.sqrt(var_binned_cl)
+            
+            
 def get_disable_mpi():
     try:
         disable_mpi_env = os.environ['DISABLE_MPI']
