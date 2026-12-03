@@ -538,9 +538,12 @@ class CMBSky(object):
 
         if has_fgs:
             print("applying beam to fg map")
-            fg_map_car = reproject.healpix2map(fg_map_hpix, shape, wcs, method="harm")
-            fg_alm = curvedsky.map2alm(fg_map_car, lmax=lmax)
-            fg_alm_beamed = curvedsky.almxfl(fg_alm, bl[:lmax+1])
+            lmax_hp=3*self.nside
+            fg_alm = hp.map2alm(fg_map_hpix, lmax=3*self.nside)
+            fg_alm_beamed = hp.almxfl(fg_alm, bl[:lmax_hp+1])
+            #fg_map_car = reproject.healpix2map(fg_map_hpix, shape, wcs, method="harm")
+            #fg_alm = curvedsky.map2alm(fg_map_car, lmax=lmax)
+            #fg_alm_beamed = curvedsky.almxfl(fg_alm, bl[:lmax+1])
             fg_map_car_beamed = enmap.zeros(shape, wcs)
             curvedsky.alm2map(fg_alm_beamed, fg_map_car_beamed)
 
@@ -634,6 +637,9 @@ class CMBSky(object):
                 source_flux_cut=None, flux_cut_freq=None,
                 ):
 
+        #use this lmax for hp.map2alm
+        mlmax=3*self.nside-1
+        
         if freq_label in self.channel_dict:
             freq = self.channel_dict[freq_label]
         else:
@@ -731,7 +737,6 @@ class CMBSky(object):
         if mask_beamed_map or (fg_model_map is not None):
             print("masking beamed map")
             print("applying beam")
-            mlmax=3*self.nside-1
             fg_alm = hp.map2alm(fg_map, lmax=mlmax)
             fg_alm_beamed = curvedsky.almxfl(fg_alm, bl[:mlmax+1])
             fg_map_beamed = hp.alm2map(fg_alm_beamed, self.nside)
@@ -766,8 +771,8 @@ class CMBSky(object):
                 
             outputs["fg_map_beamed"] = fg_map_beamed
             fg_alms = curvedsky.almxfl(
-                hp.map2alm(fg_map_beamed, lmax=lmax),
-                1./bl[:lmax+1]
+                hp.map2alm(fg_map_beamed, lmax=mlmax),
+                1./bl[:mlmax+1]
                 )
             fg_map = hp.alm2map(fg_alms, self.nside)
         else:
@@ -802,11 +807,11 @@ class CMBSky(object):
                     #print("fg_map_masked.dtype, survey_mask_hpix.dtype:")
                     #print(fg_map_masked.dtype, survey_mask_hpix.dtype)
                     
-                fg_alms = hp.map2alm(fg_map_masked, lmax=lmax)
+                fg_alms = hp.map2alm(fg_map_masked, lmax=mlmax)
                 #outputs["fg_masked_alms"] = fg_masked_alms
                 outputs["fg_mask"] = fg_mask
             else:
-                fg_alms = hp.map2alm(fg_map, lmax=lmax)
+                fg_alms = hp.map2alm(fg_map, lmax=mlmax)
 
         outputs["fg_alms"] = fg_alms
         outputs["fg_map_hpix"] = fg_map
@@ -820,7 +825,7 @@ class CMBSky(object):
                 cmb_map = hp.alm2map(cmb_alms[0], nside=self.nside)
                 if survey_mask_hpix is not None:
                     cmb_map *= survey_mask_hpix
-                cmb_alms = hp.map2alm(cmb_map, lmax=lmax)
+                cmb_alms = hp.map2alm(cmb_map, lmax=mlmax)
                 #elif use_unlensed_cmb:
                 #    print("using unlensed cmb alms")
                 #    assert len(cmb_unlensed_alms)==3

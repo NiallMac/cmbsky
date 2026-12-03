@@ -381,6 +381,8 @@ def main():
         raise ValueError("""sim_name should be websky, sehgal or sehgal10""")
     if config.nemo_true_zmax is not None:
         cmbsky.load_halo_catalog(zmax = config.nemo_true_zmax)
+    if config.mlmax is None:
+        config.mlmax = 3*cmbsky.nside - 1
     print("cmbsky.nside = ", cmbsky.nside)
     """
     kappa_alms = cmbsky.get_kappa_alms(lmax=config.lmax_out)
@@ -499,27 +501,6 @@ def main():
             print('freq = %s'%freq)
             print('getting alms')
 
-            #Get mask
-            #The source masking can by 
-            #thresholding and masking each
-            #frequency separately, or by using
-            #the same mask for each frequency (which
-            #is a union of the per-frequency masks).
-            if config.do_union_mask:
-                cib_flux_cut_thisfreq = config.cib_flux_cut
-                radiops_flux_cut_thisfreq = config.radiops_flux_cut
-                flux_cut_freq_thisfreq = flux_cut_freq
-            else:
-                if config.cib_flux_cut is not None:
-                    cib_flux_cut_thisfreq = config.cib_flux_cut[ifreq]
-                else:
-                    cib_flux_cut_thisfreq = None
-                if config.radiops_flux_cut is not None:
-                    radiops_flux_cut_thisfreq = config.radiops_flux_cut[ifreq]
-                else:
-                    radiops_flux_cut_thisfreq = None
-                flux_cut_freq_thisfreq = flux_cut_freq[ifreq]
-
             if config.flux_cut_freq is None:
                 config.flux_cut_freq = config.freqs
 
@@ -531,9 +512,6 @@ def main():
                     mmin=(float(config.m_min) if (config.m_min is not None) else None), 
                     zmax=config.zmax,
                     halo_mask_radius=config.halo_mask_radius,
-                    cib_flux_cut = cib_flux_cut_thisfreq,
-                    radiops_flux_cut = radiops_flux_cut_thisfreq,
-                    flux_cut_freq = flux_cut_freq_thisfreq,
                     nemo_mask_fgs=config.nemo_mask_fgs,
                     nemo_catalog=config.nemo_catalog,
                     nemo_mask_radius=config.nemo_mask_radius,
@@ -601,18 +579,33 @@ def main():
                 source_flux_cut = config.source_flux_cut
                 flux_cut_freq = config.flux_cut_freq
             print("config.dg_fill_fgs:", config.dg_fill_fgs)
-            sky_dict = cmbsky.get_sky(
-                freq, cmb = config.do_cmb, cib = config.do_cib,
-                tsz = config.do_tsz, ksz = config.do_ksz, rksz = config.do_rksz,
-                radiops = config.do_radiops, allfg = config.do_all,
-                cmb_alms = cmb_alms_use,
-                source_flux_cut = source_flux_cut,
-                flux_cut_freq = flux_cut_freq,
-                lmax=config.mlmax, mean_fill_fgs=config.mean_fill_fgs,
-                dg_fill_fgs=config.dg_fill_fgs,
-                fg_mask=fg_mask, survey_mask_hpix=survey_mask_hpix,
-                fg_model_map = fg_model_map, mask_beamed_map=config.mask_beamed_map,
-                bl=bl)
+            if config.get_sky_car:
+                print("using get_sky_car")
+                sky_dict = cmbsky.get_sky_car(
+                    freq, cmb = config.do_cmb, cib = config.do_cib,
+                    tsz = config.do_tsz, ksz = config.do_ksz, rksz = config.do_rksz,
+                    radiops = config.do_radiops, allfg = config.do_all,
+                    cmb_alms = cmb_alms_use,
+                    source_flux_cut = source_flux_cut,
+                    flux_cut_freq = flux_cut_freq,
+                    lmax=config.mlmax, mean_fill_fgs=config.mean_fill_fgs,
+                    dg_fill_fgs=config.dg_fill_fgs,
+                    fg_mask=fg_mask, survey_mask_hpix=survey_mask_hpix,
+                    fg_model_map = fg_model_map, mask_beamed_map=config.mask_beamed_map,
+                    bl=bl)
+            else:
+                sky_dict = cmbsky.get_sky(
+                    freq, cmb = config.do_cmb, cib = config.do_cib,
+                    tsz = config.do_tsz, ksz = config.do_ksz, rksz = config.do_rksz,
+                    radiops = config.do_radiops, allfg = config.do_all,
+                    cmb_alms = cmb_alms_use,
+                    source_flux_cut = source_flux_cut,
+                    flux_cut_freq = flux_cut_freq,
+                    lmax=config.mlmax, mean_fill_fgs=config.mean_fill_fgs,
+                    dg_fill_fgs=config.dg_fill_fgs,
+                    fg_mask=fg_mask, survey_mask_hpix=survey_mask_hpix,
+                    fg_model_map = fg_model_map, mask_beamed_map=config.mask_beamed_map,
+                    bl=bl)
 
             if config.save_fg_maps_hpix:
                 hp.write_map(
