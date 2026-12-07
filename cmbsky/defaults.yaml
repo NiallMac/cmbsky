@@ -1,25 +1,41 @@
 prepare_map:
+
+    #sim stuff	
     sim_name: "websky"
-    websky_dir: '/global/project/projectdirs/act/data/maccrann/websky'
-    sehgal_dir: '/global/project/projectdirs/act/data/maccrann/sehgal'
-    sehgal10_dir: '/global/project/projectdirs/act/data/sehgal_et_al_sims/cosmo_sim_maps/July2009/inputs/microwaveSky'
-    lensed_alms_dir: sNone
+    websky_dir: '/global/cfs/projectdirs/act/data/maccrann/websky'
+    sehgal_dir: '/global/cfs/projectdirs/act/data/maccrann/sehgal'
+    sehgal10_dir: '/global/cfs/projectdirs/act/data/sehgal_et_al_sims/cosmo_sim_maps/July2009/inputs/microwaveSky'
+    sehgal10_rot1_dir: '/global/cfs/projectdirs/act/data/maccrann/sehgal10_rot1'
+    agora_dir: '/global/cfs/projectdirs/act/data/agora_sims/outputs'
+    lensed_cmb_file: sNone
+    use_unlensed_cmb: False
+
+    #what to include
     do_cmb: True
     do_tsz: False
     do_cib: False
     do_ksz: False
+    do_rksz: False #do reionization ksz
     do_radiops: False
+
+    #noise stuff
     noise_sigma:
       - 17.
       - 17.
     noise_from_ivar: lsNone
+    noise_atm_lmin: 10
+    noise_lmax: 20000
+    noise_lknee: lsNone
+    noise_alpha: lsNone
     beam_from_file: lsNone
-    noise_maps: lsNone
     survey_mask: sNone
+    survey_mask_hpix: sNone
     noise_seed: 1234
     cmb_seeds: liNone
     cmb_seed_start: iNone
     cmb_seed_end: iNone
+
+    #beam, frequencies, lmax
     beam_fwhm:
       - 2.2
       - 1.4
@@ -28,55 +44,82 @@ prepare_map:
     freqs:
       - "0093"
       - "0145"
-    mlmax: 6000
+    mlmax: iNone
     lmax_out: 6000
+
+    #what to save
     save_maps: False
-    save_fgs_only: False
-    save_survey_mask: False
+    save_noise_only: False
+    save_fg_alms_only: False
+    save_fg_maps: False
+    save_survey_mask: True
     save_alms: True
+    save_fg_components: False #also save fg_nonoise_alms_<freq>_<component>.fits
 
     #halo masking
     halo_mask_fgs: False
-    m_min: 1e.15
+    m_min: fNone
     zmax: 4.
-    halo_mask_radius: 5.
-    num_halo: iNone
+    halo_mask_radius: 5. #arcmin, used when halo_radius_mode is "fixed"
+    #"fixed": disc of halo_mask_radius around every halo;
+    #"theta200m": disc of min(max(halo_theta200m_factor*theta_200m, halo_radius_floor), halo_radius_cap)
+    halo_radius_mode: "fixed"
+    halo_theta200m_factor: 1.
+    halo_radius_floor: 0. #arcmin
+    halo_radius_cap: fNone #arcmin
+    #fill of halo-masked pixels, in the BEAMED map of every component: "mean" or "laplace"
+    halo_fill: "mean"
 
     #nemo catalog masking
     nemo_mask_fgs: False
-    nemo_catalog: sNone
-    nemo_snr_min: fNone
-    nemo_mask_radius: 10.
-
-    fg_model_alms: lsNone
+    nemo_catalog: lsNone
+    nemo_snr_min: lfNone
+    nemo_mask_radius: 5.
+    nemo_lowz_mask_radius: lfNone
+    nemo_true_zmax: fNone
+    hack_dr6_large_mask_numbers: False
 
     #source masking
-    cib_flux_cut: lsNone
+    source_flux_cut: lsNone
     flux_cut_freq: lsNone
-    radiops_flux_cut: lsNone
-    do_union_flux_mask: False
+    do_union_mask: False
+    #fill of source-masked pixels, in the UNBEAMED maps of source_fill_components: "mean" or "laplace"
+    source_fill: "mean"
+    source_fill_components:
+      - "cib"
+      - "radiops"
+    #conjugate-gradient tolerance of the laplace fills
+    fill_tol: 1.0e-10
 
     #Set to true to not add
     #noise to maps
     disable_noise: True
 
-    fg_model_alms: lsNone
-    fg_model_maps: lsNone
 
     #multifrequency stuff
-    do_freq_coadd: False
-    freq_coadd_weights: 'freq_weights.txt'
+    do_freq_coadd: True
     coadd_freqs: lsNone
     do_hilc: False
-    deproject: sNone
-    Nl_file: sNone
+    deproj_list: [null, "tsz", "cib"] #, "cib-cibdbeta", "tsz-cib", "tsz-cib-cibdbeta"]
+    save_hilc_maps: False
+    Cltot_from_file: sNone #use Cls from file for ILC
+    Cltot_freq_key:
+        "0093" : "90"
+        "0145" : "150"
+        "0217" : "217"
+        "0353" : "353"
+        "0545" : "545"
+
+    #apply rotation to maps
+    rot: lsNone
+    
+    Nl_files: lsNone  #contains *beam-deconvolved* noise power
 
     #We're doing cltot calculations
     #to use for filters. For the ksz^2
     #project may need to include high z
     #ksz in filters.
-    include_kszr_in_cmbcl: False
-    include_kszl_in_cmbcl: False
+    save_fg_maps_hpix: False
 
 reconstruction:
     kappa_lmin: 100

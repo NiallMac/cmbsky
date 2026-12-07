@@ -137,7 +137,13 @@ def safe_mkdir(d):
         if e.errno != errno.EEXIST:
             raise(e)
 
-with open("defaults.yaml",'rb') as f:
+#Defaults come from the cmbsky package's defaults.yaml, unless the environment
+#variable CMBSKY_DEFAULTS gives another file.
+import cmbsky as _cmbsky_pkg
+DEFAULTS_FILE = os.environ.get(
+    "CMBSKY_DEFAULTS", opj(os.path.dirname(_cmbsky_pkg.__file__), "defaults.yaml"))
+print("reading defaults from %s"%DEFAULTS_FILE)
+with open(DEFAULTS_FILE,'rb') as f:
     DEFAULTS=yaml.safe_load(f)
         
 def get_config(section='prepare_map'):
@@ -185,7 +191,10 @@ def get_config(section='prepare_map'):
         with open(config_file,"rb") as f:
             config_from_file = yaml.safe_load(f)
         config.update(config_from_file[section])
-        
+        unknown = sorted(set(config_from_file[section]) - set(DEFAULTS[section]))
+        if unknown:
+            print("WARNING: config file keys not in the defaults, and not used: %s"%unknown)
+
     config['output_dir'] = output_dir
 
     for key,val in args_dict.items():
@@ -491,7 +500,7 @@ def main():
         #Save total Cls
         Cl_dict = {}
         cmb_cl_nonoise = futils.get_theory_dicts(grad=True,lmax=config.mlmax)[1]
-        fg_mask = None
+        halo_mask, source_mask = None, None
         for ifreq,freq in enumerate(config.freqs):
             if rank>=len(config.freqs):
                 return
@@ -501,17 +510,19 @@ def main():
             print('freq = %s'%freq)
             print('getting alms')
 
-            if config.flux_cut_freq is None:
-                config.flux_cut_freq = config.freqs
-
-            #only need to calculate fg_mask if (not config.do_union_mask)
-            #or ifreq == 0
-            if (fg_mask is None) or (not config.do_union_mask):
-                fg_mask = cmbsky.get_fg_mask(
+            #Masks. The halo mask (halos, and optionally a nemo catalogue) does not depend
+            #on frequency, so is made once. Pixels where it is False are filled in the
+            #BEAMED map of every component (config.halo_fill).
+            if halo_mask is None:
+                halo_mask = cmbsky.get_fg_mask(
                     halo_mask_fgs=config.halo_mask_fgs,
-                    mmin=(float(config.m_min) if (config.m_min is not None) else None), 
+                    mmin=(float(config.m_min) if (config.m_min is not None) else None),
                     zmax=config.zmax,
                     halo_mask_radius=config.halo_mask_radius,
+                    halo_radius_mode=config.halo_radius_mode,
+                    halo_theta200m_factor=config.halo_theta200m_factor,
+                    halo_radius_floor=config.halo_radius_floor,
+                    halo_radius_cap=config.halo_radius_cap,
                     nemo_mask_fgs=config.nemo_mask_fgs,
                     nemo_catalog=config.nemo_catalog,
                     nemo_mask_radius=config.nemo_mask_radius,
@@ -521,91 +532,46 @@ def main():
                     rot = config.rot, #note we need to pass rot here for the nemo catalog,
                     hack_dr6_large_mask_numbers=config.hack_dr6_large_mask_numbers
                 )
-            else:
-                print("not recalculating mask for freq %s"%freq)
-            #Save f_sky masked
-            n=len(fg_mask)
-            f_sky_masked = float(n - fg_mask.sum())/n
-            with open(opj(cmb_seed_output_dir,
-                            "mask_fsky_%s.dat"%freq),
-                      'w') as f:
-                f.write("mask_fsky = %.4e"%f_sky_masked)
-                
-            print(type(fg_mask))
-
-            fg_model_map = None
-            if config.fg_model_maps is not None:
-                #assert config.fg_model_alms is None
-                if config.fg_model_maps[ifreq] is None:
-                    print("no fg model map for frqeuency %s GHz")
-                else:
-                    print("subtracting model map %s"%config.fg_model_maps[ifreq])
-                    if isinstance(config.fg_model_maps[ifreq], list):
-                        fg_model_map = enmap.read_map(config.fg_model_maps[ifreq][0])
-                        for f in config.fg_model_maps[ifreq][1:]:
-                            fg_model_map += enmap.read_map(f)
-                    else:
-                        fg_model_map = enmap.read_map(config.fg_model_maps[ifreq])
-            if fg_model_map is None:
-                print("not subtracting an fg model map")
-                        
-            #we may need a beam here
-            if config.beam_from_file is not None:
-                beam_from_file = config.beam_from_file[ifreq]
-            else:
-                beam_from_file = None
-            if ((fg_model_map is not None) or (config.mask_beamed_map)):
-                if beam_from_file is not None:
-                    print("reading beam for model map from %s"%beam_from_file)
-                    l,bl = np.loadtxt(config.beam_from_file[ifreq],
-                                      usecols=(0,1), unpack=True)
-                    assert np.isclose(l[0],0.)
-                    bl = bl/bl[0]
-                    bl = bl[:config.mlmax+1]
-                else:
-                    print("no beam file for model map, using Gaussian with fwhm %.2f"%config.beam_fwhm[ifreq])
-                    beam_fn = lambda x: maps.gauss_beam(x, config.beam_fwhm[ifreq])
-                    unbeam_fn = lambda x: 1./maps.gauss_beam(x, config.beam_fwhm[ifreq])
-                    bl = beam_fn(np.arange(config.mlmax+1))
-            else:
-                bl = None
-
+            #The source mask: CIB and radio flux above source_flux_cut[i] at flux_cut_freq[i].
+            #Per channel (each channel's own cut), or with do_union_mask the union of all
+            #channels' cuts. Pixels where it is False are filled in the UNBEAMED maps of the
+            #components in config.source_fill_components (config.source_fill).
             if config.source_flux_cut is None:
-                source_flux_cut = None
-            elif not config.do_union_mask:
-                source_flux_cut = config.source_flux_cut[ifreq]
-                flux_cut_freq = config.flux_cut_freq[ifreq]
+                source_mask = None
+            elif (source_mask is None) or (not config.do_union_mask):
+                flux_cut_freqs = config.flux_cut_freq if config.flux_cut_freq is not None else config.freqs
+                if config.do_union_mask:
+                    cuts, cut_freqs = config.source_flux_cut, flux_cut_freqs
+                else:
+                    cuts, cut_freqs = [config.source_flux_cut[ifreq]], [flux_cut_freqs[ifreq]]
+                source_mask = cmbsky.get_source_mask(cuts, cut_freqs)
+            fg_mask = halo_mask if source_mask is None else (halo_mask & source_mask)
+            #Save f_sky masked
+            with open(opj(cmb_seed_output_dir, "mask_fsky_%s.dat"%freq), 'w') as f:
+                f.write("mask_fsky = %.4e\n"%(1. - fg_mask.mean()))
+                f.write("halo_mask_fsky = %.4e\n"%(1. - halo_mask.mean()))
+                if source_mask is not None:
+                    f.write("source_mask_fsky = %.4e\n"%(1. - source_mask.mean()))
+
+            #Beam, to 3*nside-1 as get_sky needs: the halo fill acts on the beamed map
+            if config.beam_from_file is not None:
+                l,bl_sky = np.loadtxt(config.beam_from_file[ifreq], usecols=(0,1), unpack=True)
+                assert np.isclose(l[0],0.)
+                bl_sky = (bl_sky/bl_sky[0])[:3*cmbsky.nside]
             else:
-                source_flux_cut = config.source_flux_cut
-                flux_cut_freq = config.flux_cut_freq
-            print("config.dg_fill_fgs:", config.dg_fill_fgs)
-            if config.get_sky_car:
-                print("using get_sky_car")
-                sky_dict = cmbsky.get_sky_car(
-                    freq, cmb = config.do_cmb, cib = config.do_cib,
-                    tsz = config.do_tsz, ksz = config.do_ksz, rksz = config.do_rksz,
-                    radiops = config.do_radiops, allfg = config.do_all,
-                    cmb_alms = cmb_alms_use,
-                    source_flux_cut = source_flux_cut,
-                    flux_cut_freq = flux_cut_freq,
-                    lmax=config.mlmax, mean_fill_fgs=config.mean_fill_fgs,
-                    dg_fill_fgs=config.dg_fill_fgs,
-                    fg_mask=fg_mask, survey_mask_hpix=survey_mask_hpix,
-                    fg_model_map = fg_model_map, mask_beamed_map=config.mask_beamed_map,
-                    bl=bl)
-            else:
-                sky_dict = cmbsky.get_sky(
-                    freq, cmb = config.do_cmb, cib = config.do_cib,
-                    tsz = config.do_tsz, ksz = config.do_ksz, rksz = config.do_rksz,
-                    radiops = config.do_radiops, allfg = config.do_all,
-                    cmb_alms = cmb_alms_use,
-                    source_flux_cut = source_flux_cut,
-                    flux_cut_freq = flux_cut_freq,
-                    lmax=config.mlmax, mean_fill_fgs=config.mean_fill_fgs,
-                    dg_fill_fgs=config.dg_fill_fgs,
-                    fg_mask=fg_mask, survey_mask_hpix=survey_mask_hpix,
-                    fg_model_map = fg_model_map, mask_beamed_map=config.mask_beamed_map,
-                    bl=bl)
+                bl_sky = maps.gauss_beam(np.arange(3*cmbsky.nside), config.beam_fwhm[ifreq])
+
+            sky_dict = cmbsky.get_sky(
+                freq, cmb = config.do_cmb, cib = config.do_cib,
+                tsz = config.do_tsz, ksz = config.do_ksz, rksz = config.do_rksz,
+                radiops = config.do_radiops,
+                cmb_alms = cmb_alms_use, lmax=config.mlmax, bl=bl_sky,
+                source_mask=source_mask, source_fill=config.source_fill,
+                source_fill_components=tuple(config.source_fill_components),
+                halo_mask=(halo_mask if config.halo_mask_fgs or config.nemo_mask_fgs else None),
+                halo_fill=config.halo_fill, fill_tol=config.fill_tol,
+                survey_mask_hpix=survey_mask_hpix,
+                return_fg_map=config.save_fg_maps_hpix)
 
             if config.save_fg_maps_hpix:
                 hp.write_map(
@@ -614,7 +580,9 @@ def main():
                     sky_dict["fg_map_hpix"]
                     )
 
-            #also save masks - may need for meanfield calculation
+            #also save masks - may need for meanfield calculation.
+            #fg_mask_hpix: halo & source mask (times the survey mask if any);
+            #halo_mask_hpix / source_mask_hpix: the two masks separately (1 = kept).
             if survey_mask_hpix is not None:
                 mask = survey_mask_hpix.copy()
                 mask[~fg_mask] = 0.
@@ -625,16 +593,19 @@ def main():
                     "fg_mask_hpix_%s.fits"%freq),
                     mask, overwrite=True
                     )
-
+            if ifreq == 0 or not config.do_union_mask:
+                if ifreq == 0:
+                    hp.write_map(opj(cmb_seed_output_dir, "halo_mask_hpix.fits"),
+                                 halo_mask.astype(np.uint8), dtype=np.uint8, overwrite=True)
+                if source_mask is not None:
+                    hp.write_map(opj(cmb_seed_output_dir, "source_mask_hpix_%s.fits"%(
+                        "union" if config.do_union_mask else freq)),
+                                 source_mask.astype(np.uint8), dtype=np.uint8, overwrite=True)
 
             if config.rot is not None:
                 print(config.rot)
                 config.rot = [float(eval(str(x))) for x in config.rot]
                 r = hp.rotator.Rotator(rot=config.rot, deg=False)
-                if fg_model_alms is not None:
-                    print("rotating model alms by %s"%config.rot)
-                    #rotate
-                    fg_model_alms = r.rotate_alm(fg_model_alms)
 
             #save w factors
             if ifreq==0:
@@ -653,6 +624,7 @@ def main():
             #    fg_alms = sky_dict['fg_masked_alms']
             #else:
             fg_alms = sky_dict['fg_alms']
+            fg_alms_components = sky_dict['fg_alms_components']
             if not config.do_cmb:
                 sky_dict['cmb_alms'] = np.zeros_like(fg_alms)
 
@@ -662,6 +634,8 @@ def main():
                 #rotate
                 print("rotating fg alms by %s"%config.rot)
                 fg_alms = r.rotate_alm(fg_alms)
+                if config.save_fg_components:
+                    fg_alms_components = {k: r.rotate_alm(v) for k, v in fg_alms_components.items()}
                 if (config.save_maps or (not config.save_fg_alms_only)):
                     print("rotating sky alms by %s"%config.rot)
                     cmb_alms = r.rotate_alm(cmb_alms)
@@ -902,6 +876,14 @@ def main():
                     change_alm_lmax(fg_alms,config.lmax_out),
                     overwrite=True
                 )
+                #each component, with the same masks and fills; they sum to the total
+                if config.save_fg_components:
+                    for comp, comp_alms in fg_alms_components.items():
+                        hp.fitsfunc.write_alm(
+                            opj(cmb_seed_output_dir,
+                                "fg_nonoise_alms_%s_%s.fits"%(freq, comp)),
+                            change_alm_lmax(comp_alms, config.lmax_out),
+                            overwrite=True)
 
             #save Cls
             cl_fg = get_cl_fg_smooth(fg_alms) / wfacs["w2"]
