@@ -309,6 +309,24 @@ class CMBSky(object):
             ps_flux_density, flux_cut)
         return ps_flux_mask
     
+    def get_source_mask(self, flux_cuts, flux_cut_freqs, cib=True, radiops=True):
+        """
+        Boolean healpix mask (True = kept) removing pixels where the CIB (if cib) or
+        radio point-source (if radiops) flux exceeds flux_cuts[i] [mJy] at flux_cut_freqs[i],
+        for every i (a pixel is masked if it is above the cut at any listed frequency).
+        A cut of None is skipped.
+        """
+        keep = np.ones(hp.nside2npix(self.nside), dtype=bool)
+        for cut, cut_freq in zip(flux_cuts, flux_cut_freqs):
+            if cut is None:
+                continue
+            if cib:
+                keep &= self.get_cib_flux_mask(cut_freq, cut)
+            if radiops:
+                keep &= self.get_radio_ps_flux_mask(cut_freq, cut)
+        print("source mask: %d pixels masked" % (~keep).sum())
+        return keep
+
     def get_fg_mask(self, halo_mask_fgs=False, mmin=None, zmax=4.,
                     halo_mask_radius=10., halo_radius_mode="fixed",
                     halo_theta200m_factor=1., halo_radius_floor=0.,
@@ -642,6 +660,7 @@ class CMBSky(object):
     def get_sky(self, freq_label, cmb=True, tsz=False, ksz=False, rksz=False,
                 cib=False, radiops=False, cmb_alms=None, lmax=None, bl=None,
                 source_mask=None, source_fill="mean",
+                source_fill_components=("cib", "radiops"),
                 halo_mask=None, halo_fill="mean", fill_tol=1.e-10,
                 survey_mask_hpix=None, return_fg_map=False):
         """
@@ -649,8 +668,9 @@ class CMBSky(object):
 
         Each foreground component is processed separately, with the same masks and fills:
           1. read its healpix map;
-          2. fill pixels where source_mask is False in the UNBEAMED map (approximates
-             source subtraction), method source_fill ("mean" or "laplace");
+          2. if the component is in source_fill_components, fill pixels where source_mask
+             is False in the UNBEAMED map (approximates subtracting the sources, so other
+             components are left alone), method source_fill ("mean" or "laplace");
           3. convolve with the beam bl (skipped if bl is None);
           4. fill pixels where halo_mask is False in the BEAMED map, method halo_fill;
           5. multiply by survey_mask_hpix (if given), map2alm, divide by bl.
@@ -690,7 +710,7 @@ class CMBSky(object):
                 continue
             print("get_sky: processing %s" % name)
             m = np.asarray(readers[name](), dtype=np.float64)
-            if source_mask is not None:
+            if source_mask is not None and name in source_fill_components:
                 m = fill(m, source_mask, source_fill)
             if bl is not None:
                 m = hp.alm2map(curvedsky.almxfl(hp.map2alm(m, lmax=mlmax), bl), self.nside)
