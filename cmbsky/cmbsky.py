@@ -12,7 +12,7 @@ import astropy.io.fits as afits
 import h5py
 from astropy.cosmology import FlatLambdaCDM, z_at_value
 from .halo_mask import halo_mask_radius as get_halo_mask_radii, disc_mask_healpix
-from .inpaint import fill_holes, healpix_neighbours
+from .inpaint import fill_holes, fill_holes_smooth_healpix, healpix_neighbours
 from astropy import units as u
 from astropy.coordinates import SkyCoord
 import astropy.units as units
@@ -659,9 +659,10 @@ class CMBSky(object):
     
     def get_sky(self, freq_label, cmb=True, tsz=False, ksz=False, rksz=False,
                 cib=False, radiops=False, cmb_alms=None, lmax=None, bl=None,
-                source_mask=None, source_fill="mean",
+                source_mask=None, source_fill="smooth",
                 source_fill_components=("cib", "radiops"),
-                halo_mask=None, halo_fill="mean", fill_tol=1.e-10,
+                halo_mask=None, halo_fill="smooth", halo_fill_components=None,
+                fill_tol=1.e-10, fill_smooth_fwhm=3., per_component=True,
                 survey_mask_hpix=None, return_fg_map=False):
         """
         Foreground (and optionally CMB) alms at one frequency, from the healpix sim maps.
@@ -670,12 +671,19 @@ class CMBSky(object):
           1. read its healpix map;
           2. if the component is in source_fill_components, fill pixels where source_mask
              is False in the UNBEAMED map (approximates subtracting the sources, so other
-             components are left alone), method source_fill ("mean" or "laplace");
+             components are left alone), method source_fill;
           3. convolve with the beam bl (skipped if bl is None);
-          4. fill pixels where halo_mask is False in the BEAMED map, method halo_fill;
+          4. if the component is in halo_fill_components (None = all components), fill
+             pixels where halo_mask is False in the BEAMED map, method halo_fill;
           5. multiply by survey_mask_hpix (if given), map2alm, divide by bl.
         Every step is linear, so the component alms sum to the total fg_alms.
+        per_component=False: components that get the same fills are summed first and
+        processed together (fewer transforms and fills); fg_alms_components is then keyed
+        by the group, e.g. "tsz+ksz".
         source_mask, halo_mask: bool healpix maps, True = kept.
+        Fill methods (cmbsky.inpaint): "smooth" (default; smooth(m*keep)/smooth(keep) with a
+        Gaussian of fill_smooth_fwhm arcmin), "laplace" (more accurate, ~8x slower on the
+        websky 2e14 halo mask; cg tolerance fill_tol) or "mean".
         lmax: lmax of the returned alms (default 3*nside-1; transforms use 3*nside-1).
         With survey_mask_hpix and a mean fill, the mean is over kept pixels with survey > 0.5.
         Returns dict with fg_alms, fg_alms_components {name: alms}, cmb_alms, total_alms,
@@ -695,6 +703,8 @@ class CMBSky(object):
             outputs["w%d" % p] = 1. if survey is None else float((survey**p).mean())
 
         def fill(m, keep, method):
+            if method == "smooth":
+                return fill_holes_smooth_healpix(m, keep, fill_smooth_fwhm)
             if method == "mean" and survey is not None:
                 m = m.copy(); m[~keep] = m[keep & (survey > 0.5)].mean()
                 return m
@@ -704,17 +714,27 @@ class CMBSky(object):
                    "rksz": self.get_rksz_temp, "cib": lambda: self.get_cib_temp(freq),
                    "radiops": lambda: self.get_radio_ps_temp(freq)}
         use = {"tsz": tsz, "ksz": ksz, "rksz": rksz, "cib": cib, "radiops": radiops}
-        comp_alms = {}
+        # (source fill?, halo fill?) for each component; group components to process together
+        groups = {}
         for name in ["tsz", "ksz", "rksz", "cib", "radiops"]:
             if not use[name]:
                 continue
-            print("get_sky: processing %s" % name)
-            m = np.asarray(readers[name](), dtype=np.float64)
-            if source_mask is not None and name in source_fill_components:
+            fills = (source_mask is not None and name in source_fill_components,
+                     halo_mask is not None and (halo_fill_components is None or name in halo_fill_components))
+            groups.setdefault((name,) if per_component else fills, (fills, []))[1].append(name)
+        comp_alms = {}
+        for fills, names in groups.values():
+            do_source, do_halo = fills
+            print("get_sky: processing %s (source fill %s, halo fill %s)" % ("+".join(names), do_source, do_halo))
+            m = np.zeros(hp.nside2npix(self.nside))
+            for name in names:
+                m += np.asarray(readers[name](), dtype=np.float64)
+            name = "+".join(names)
+            if do_source:
                 m = fill(m, source_mask, source_fill)
             if bl is not None:
                 m = hp.alm2map(curvedsky.almxfl(hp.map2alm(m, lmax=mlmax), bl), self.nside)
-            if halo_mask is not None:
+            if do_halo:
                 m = fill(m, halo_mask, halo_fill)
             if survey is not None:
                 m = m * survey

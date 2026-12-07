@@ -10,6 +10,11 @@ method="laplace": holes solve the discrete Laplace equation (each hole pixel equ
                   values. This is what repeated smoothing ("diffusion") converges to.
 Both are linear in m and leave kept pixels unchanged. The Laplace fill is linear to
 the conjugate-gradient tolerance tol.
+
+Healpix-only alternative (about 8x faster than laplace on the websky 2e14 halo mask,
+rms error in the holes 0.33 vs 0.29 of the map rms for a CMB-like map):
+fill_holes_smooth_healpix: each hole pixel takes smooth(m*keep)/smooth(keep) with a
+    Gaussian of fwhm_arcmin (doubling fwhm where smooth(keep) < min_weight).
 """
 import numpy as np
 import healpy as hp
@@ -71,3 +76,20 @@ def _laplace_solve(m, keep, hole, neighbours, tol, maxiter, info):
     info.update(cg_iterations=niter[0], tol=tol,
                 rel_residual=float(np.linalg.norm(A @ x - b) / np.linalg.norm(b)))
     return x
+
+
+def fill_holes_smooth_healpix(m, keep, fwhm_arcmin, lmax=None, min_weight=0.05):
+    """Hole pixels take smooth(m*keep)/smooth(keep); fwhm doubled where smooth(keep) < min_weight."""
+    m = np.asarray(m, dtype=np.float64); keep = np.asarray(keep, dtype=bool)
+    nside = hp.npix2nside(m.size); lmax = 3*nside - 1 if lmax is None else lmax
+    out = m.copy(); todo = np.flatnonzero(~keep); fwhm = fwhm_arcmin
+    alm_num = hp.map2alm(np.where(keep, m, 0.), lmax=lmax, iter=0)
+    alm_den = hp.map2alm(keep.astype(np.float64), lmax=lmax, iter=0)
+    while len(todo):
+        bl = hp.gauss_beam(np.radians(fwhm/60.), lmax=lmax)
+        num = hp.alm2map(hp.almxfl(alm_num, bl), nside)[todo]
+        den = hp.alm2map(hp.almxfl(alm_den, bl), nside)[todo]
+        ok = den >= min_weight
+        out[todo[ok]] = num[ok] / den[ok]
+        todo = todo[~ok]; fwhm *= 2
+    return out

@@ -26,6 +26,10 @@ prepare_map:
     noise_atm_lmin: 10
     noise_lmax: 20000
     noise_lknee: lsNone
+    #absolute red-noise amplitude [uK^2 sr] at ell=1000 per channel, added to the white noise with
+    #slope noise_alpha (the forecast's so_noise_models form; e.g. 93: 2.234622e-05, 145: 2.810854e-04,
+    #225: 1.246217e-02, 280: 7.310117e-02, with noise_alpha -3.5). Use instead of noise_lknee.
+    noise_red_amp_1000: lfNone
     noise_alpha: lsNone
     beam_from_file: lsNone
     survey_mask: sNone
@@ -67,8 +71,10 @@ prepare_map:
     halo_theta200m_factor: 1.
     halo_radius_floor: 0. #arcmin
     halo_radius_cap: fNone #arcmin
-    #fill of halo-masked pixels, in the BEAMED map of every component: "mean" or "laplace"
-    halo_fill: "mean"
+    #fill of halo-masked pixels, in the BEAMED map: "smooth", "laplace" or "mean"
+    halo_fill: "smooth"
+    #components that get the halo fill; None = all (e.g. ["tsz"] to inpaint only tSZ)
+    halo_fill_components: lsNone
 
     #nemo catalog masking
     nemo_mask_fgs: False
@@ -83,13 +89,15 @@ prepare_map:
     source_flux_cut: lsNone
     flux_cut_freq: lsNone
     do_union_mask: False
-    #fill of source-masked pixels, in the UNBEAMED maps of source_fill_components: "mean" or "laplace"
-    source_fill: "mean"
+    #fill of source-masked pixels, in the UNBEAMED maps of source_fill_components: "smooth", "laplace" or "mean"
+    source_fill: "smooth"
     source_fill_components:
       - "cib"
       - "radiops"
     #conjugate-gradient tolerance of the laplace fills
     fill_tol: 1.0e-10
+    #Gaussian fwhm [arcmin] of the smooth fills (doubled where too little of the kernel is kept)
+    fill_smooth_fwhm: 3.
 
     #Set to true to not add
     #noise to maps
@@ -100,6 +108,8 @@ prepare_map:
     do_freq_coadd: True
     coadd_freqs: lsNone
     do_hilc: False
+    #boxcar width (multipoles) for smoothing measured foreground spectra (ILC covariance, Clfg outputs)
+    cl_fg_smooth_n: 20
     deproj_list: [null, "tsz", "cib"] #, "cib-cibdbeta", "tsz-cib", "tsz-cib-cibdbeta"]
     save_hilc_maps: False
     Cltot_from_file: sNone #use Cls from file for ILC

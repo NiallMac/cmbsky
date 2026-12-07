@@ -108,14 +108,17 @@ def alm2map(alm, m):
     return curvedsky.alm2map(alm, m) #, tweak=True)
 
 
-def get_cl_fg_smooth(alm1, alm2=None, n=20):
+CL_FG_SMOOTH_N = 20 #set from config.cl_fg_smooth_n in main()
+
+def get_cl_fg_smooth(alm1, alm2=None, n=None):
+    """Cross power of alm1 and alm2, smoothed with a boxcar of n multipoles
+    (default CL_FG_SMOOTH_N), normalised at the edges (no zero-padding bias)."""
+    n = CL_FG_SMOOTH_N if n is None else n
     if alm2 is None:
         alm2=alm1
     cl = curvedsky.alm2cl(alm1, alm2)
-    window = np.ones(int(n))/float(n)
-    cl_out = np.convolve(cl, window, mode="same")
-    cl_out[-n:] = cl[-n:]
-    return cl_out
+    window = np.ones(int(n))
+    return np.convolve(cl, window, mode="same") / np.convolve(np.ones_like(cl), window, mode="same")
 
 
 def get_disable_mpi():
@@ -339,6 +342,8 @@ def main():
     
 
     config, config_from_file, defaults = get_config()
+    global CL_FG_SMOOTH_N
+    CL_FG_SMOOTH_N = config.cl_fg_smooth_n
 
     #sort out cmb seeds
     if config.cmb_seeds is None:
@@ -570,6 +575,12 @@ def main():
                 source_fill_components=tuple(config.source_fill_components),
                 halo_mask=(halo_mask if config.halo_mask_fgs or config.nemo_mask_fgs else None),
                 halo_fill=config.halo_fill, fill_tol=config.fill_tol,
+                fill_smooth_fwhm=config.fill_smooth_fwhm,
+                halo_fill_components=(None if config.halo_fill_components is None
+                                      else tuple(config.halo_fill_components)),
+                #process each component separately only if saving them; otherwise
+                #components with the same fills are summed and processed together
+                per_component=config.save_fg_components,
                 survey_mask_hpix=survey_mask_hpix,
                 return_fg_map=config.save_fg_maps_hpix)
 
@@ -681,7 +692,19 @@ def main():
                 Nl = np.load(config.Nl_files[ifreq])[:config.mlmax+1]
             elif config.noise_from_ivar is None:
                 ells = np.arange(config.mlmax+1)
-                if config.noise_lknee is not None:
+                if config.noise_red_amp_1000 is not None:
+                    #absolute red (atmospheric) term added to the white noise, as in the
+                    #forecast (so_noise_models): N_beamed = N_white + amp (ell/1000)^alpha [uK^2 sr]
+                    assert config.noise_lknee is None, "give noise_red_amp_1000 or noise_lknee, not both"
+                    if not config.disable_noise:
+                        raise NotImplementedError("noise_red_amp_1000 sets the noise spectra only; "
+                                                  "noise simulation with it is not implemented")
+                    Nl_white = (config.noise_sigma[ifreq] * np.pi/180./60.)**2
+                    Nl_beamed = Nl_white + float(config.noise_red_amp_1000[ifreq]) * (
+                        np.maximum(ells, 1)/1000.)**float(config.noise_alpha[ifreq])
+                    Nl_beamed[ells<config.noise_atm_lmin] = Nl_white
+                    Nl_beamed[0] = 0.
+                elif config.noise_lknee is not None:
                     red_fac = (config.noise_lknee[ifreq]/ells)**-config.noise_alpha[ifreq]
                     red_fac[ells<config.noise_atm_lmin]=0.
                     Nl_white = (config.noise_sigma[ifreq] * np.pi/180./60.)**2
