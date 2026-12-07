@@ -12,6 +12,7 @@ import astropy.io.fits as afits
 import h5py
 from astropy.cosmology import FlatLambdaCDM, z_at_value
 from .halo_mask import halo_mask_radius as get_halo_mask_radii, disc_mask_healpix
+from .inpaint import fill_holes, healpix_neighbours
 from astropy import units as u
 from astropy.coordinates import SkyCoord
 import astropy.units as units
@@ -638,263 +639,92 @@ class CMBSky(object):
         outputs["sky_alms"] = sky_alms
         return outputs
     
-    def get_sky(self, freq_label, cmb=True, cib=False, tsz=False,
-                ksz=False, rksz=False, radiops=False, allfg=False,
-                cmb_unlensed_alms=None,
-                cmb_alms=None, lmax=4000,
-                fg_mask=None, mean_fill_fgs=True, dg_fill_fgs=False,
-                fg_model_map=None, bl=None,
-                survey_mask_hpix=None, mask_beamed_map=False,
-                source_flux_cut=None, flux_cut_freq=None,
-                ):
+    def get_sky(self, freq_label, cmb=True, tsz=False, ksz=False, rksz=False,
+                cib=False, radiops=False, cmb_alms=None, lmax=None, bl=None,
+                source_mask=None, source_fill="mean",
+                halo_mask=None, halo_fill="mean", fill_tol=1.e-10,
+                survey_mask_hpix=None, return_fg_map=False):
+        """
+        Foreground (and optionally CMB) alms at one frequency, from the healpix sim maps.
 
-        #use this lmax for hp.map2alm
-        mlmax=3*self.nside-1
-        
-        if freq_label in self.channel_dict:
-            freq = self.channel_dict[freq_label]
-        else:
-            freq = freq_label
-            
-        
-        if flux_cut_freq is None:
-            flux_cut_freq=freq
-            
+        Each foreground component is processed separately, with the same masks and fills:
+          1. read its healpix map;
+          2. fill pixels where source_mask is False in the UNBEAMED map (approximates
+             source subtraction), method source_fill ("mean" or "laplace");
+          3. convolve with the beam bl (skipped if bl is None);
+          4. fill pixels where halo_mask is False in the BEAMED map, method halo_fill;
+          5. multiply by survey_mask_hpix (if given), map2alm, divide by bl.
+        Every step is linear, so the component alms sum to the total fg_alms.
+        source_mask, halo_mask: bool healpix maps, True = kept.
+        lmax: lmax of the returned alms (default 3*nside-1; transforms use 3*nside-1).
+        With survey_mask_hpix and a mean fill, the mean is over kept pixels with survey > 0.5.
+        Returns dict with fg_alms, fg_alms_components {name: alms}, cmb_alms, total_alms,
+        w1, w2, w4 (survey-mask factors; 1 if no survey mask), and fg_map_hpix
+        (alm2map of fg_alms) if return_fg_map.
+        """
+        freq = self.channel_dict.get(freq_label, freq_label)
+        mlmax = 3*self.nside - 1
+        lmax = mlmax if lmax is None else lmax
+        if bl is not None:
+            bl = np.asarray(bl)[:mlmax+1]
+            assert len(bl) == mlmax+1, "bl must extend to 3*nside-1 = %d" % mlmax
+        nbrs = healpix_neighbours(self.nside)
+        survey = survey_mask_hpix
         outputs = {}
-        fg_map = np.zeros(hp.nside2npix(self.nside))
-        has_fgs = False
-        if fg_mask is None:
-            fg_mask = np.ones_like(fg_map, dtype=bool)
+        for p in [1, 2, 4]:
+            outputs["w%d" % p] = 1. if survey is None else float((survey**p).mean())
 
-        source_flux_cut_mask = np.ones_like(fg_map, dtype=bool)
+        def fill(m, keep, method):
+            if method == "mean" and survey is not None:
+                m = m.copy(); m[~keep] = m[keep & (survey > 0.5)].mean()
+                return m
+            return fill_holes(m, keep, method, neighbours=nbrs, tol=fill_tol)
 
-        if source_flux_cut is not None:
-            if not isinstance(source_flux_cut, list):
-                source_flux_cut = [source_flux_cut]
-        if flux_cut_freq is not None:
-            if not isinstance(flux_cut_freq, list):
-                flux_cut_freq = [flux_cut_freq]
-        
-        if allfg:
-            print("doing allfg")
-            allfg_temp = self.get_allfg_temp(freq)
-            if source_flux_cut is not None:
-                for flux_cut,cut_freq in zip(source_flux_cut, flux_cut_freq):
-                    if flux_cut is not None:
-                        print("cutting allfg flux > %.2f mJY at %s GHz"%(flux_cut, cut_freq))
-                        flux_density_MJy = self.get_allfg_temp(cut_freq) / get_cib_conversion_factor(cut_freq)
-                        source_flux_cut_mask *= self.get_flux_mask(
-                        flux_density_MJy, flux_cut)
-                    else:
-                        print("no source flux cut for freq %s"%cut_freq)
-                #allfg_temp[~flux_mask] = (allfg_temp[flux_mask]).mean()
-            fg_map += allfg_temp
-            has_fgs = True
-            
-        if cib:
-            cib_temp = self.get_cib_temp(freq)
-            if source_flux_cut is not None:
-                for flux_cut, cut_freq in zip(source_flux_cut, flux_cut_freq):
-                    if flux_cut is not None:
-                        print(flux_cut, cut_freq)
-                        print("cutting cib flux > %.2f mJY at %s GHz"%(flux_cut, cut_freq))
-                        cib_source_mask = self.get_cib_flux_mask(cut_freq, flux_cut)
-                    else:
-                        print("no source flux cut for freq %s"%cut_freq)
-                cib_temp[cib_source_mask] = 0.
-            fg_map += cib_temp
-            has_fgs = True
-
-        if radiops:
-            ps_temp = self.get_radio_ps_temp(freq)
-            if source_flux_cut is not None:
-                for flux_cut,cut_freq in zip(source_flux_cut, flux_cut_freq):
-                    if flux_cut is not None:
-                        print("cutting radio source flux > %.2f mJY at %s GHz"%(flux_cut, cut_freq))
-                        ps_source_mask = self.get_radio_ps_flux_mask(cut_freq, flux_cut)
-                    else:
-                        print("no source flux cut for freq %s"%cut_freq)
-                ps_temp[ps_source_mask] = 0.
-            fg_map += ps_temp
-            has_fgs = True
-
-        #total mask
-        if dg_fill_fgs:
-            fg_map_masked = fg_map * fg_mask
-            fg_map[~fg_mask] = hp.ud_grade(
-                (hp.ud_grade(fg_map_masked, 512)), self.nside)[~fg_mask]
-        else:
-            fg_map[~fg_mask] = fg_map[fg_mask].mean()
-            
-        if tsz:
-            tsz_temp = self.get_tsz_temp(freq)
-            fg_map += tsz_temp
-            has_fgs = True
-
-        if ksz:
-            ksz_temp = self.get_ksz_temp()
-            fg_map += ksz_temp
-            has_fgs = True
-
-        if rksz:
-            rksz_temp = self.get_rksz_temp()
-            fg_map += rksz_temp
-            has_fgs = True
-
-        total_mask = fg_mask.copy()
-        if survey_mask_hpix is not None:
-            total_mask *= (survey_mask_hpix>0.5)
-        
-        if mask_beamed_map or (fg_model_map is not None):
-            print("masking beamed map")
-            print("applying beam")
-            fg_alm = hp.map2alm(fg_map, lmax=mlmax)
-            fg_alm_beamed = curvedsky.almxfl(fg_alm, bl[:mlmax+1])
-            fg_map_beamed = hp.alm2map(fg_alm_beamed, self.nside)
-
-            if fg_model_map is not None:
-                print("subtracting fg_model_map")
-                fg_model_map_hpix = reproject.map2healpix(fg_model_map,
-                                                          nside=self.nside)
-                fg_map_beamed -= fg_model_map_hpix
-
-            if fg_mask is not None:
-                if mean_fill_fgs:
-                    print("filling fg_mask with map mean")
-                    mean_val = (fg_map_beamed[total_mask]).mean()
-                    #fg_map_beamed -= mean_val
-                    #mean_val = (fg_map_beamed[total_mask]).mean()
-                    #print("mean filling map with value:", mean_val)
-                    #print("median =", np.median(fg_map_beamed[total_mask]))
-                    print("applied fg_mask with fsky:", float(fg_mask.sum())/len(fg_mask))
-                    fg_map_beamed[~fg_mask] = mean_val
-                else:
-                    fg_map_beamed[~fg_mask] = 0.
-
-            if survey_mask_hpix is not None:
-                print("applying survey_mask_hpix")
-                fg_map_beamed *= survey_mask_hpix
-                #also calculate w factors
-                outputs["w1"] = (survey_mask_hpix).mean()
-                outputs["w2"] = (survey_mask_hpix**2).mean()
-                outputs["w4"] = (survey_mask_hpix**4).mean()
-                print("applied survey mask with fsky:",outputs["w1"])
-                
-            outputs["fg_map_beamed"] = fg_map_beamed
-            fg_alms = curvedsky.almxfl(
-                hp.map2alm(fg_map_beamed, lmax=mlmax),
-                1./bl[:mlmax+1]
-                )
-            fg_map = hp.alm2map(fg_alms, self.nside)
-        else:
-            if survey_mask_hpix is not None:
-                fg_map *= survey_mask_hpix
-                #also calculate w factors
-                outputs["w1"] = (survey_mask_hpix).mean()
-                outputs["w2"] = (survey_mask_hpix**2).mean()
-                outputs["w4"] = (survey_mask_hpix**4).mean()
-                print("applied survey mask with fsky:",outputs["w1"])
-
-            #if we've done some fg masking,
-            #make the masked map and alms
-            if not np.all(fg_mask == True):
-                if mean_fill_fgs:
-                    assert dg_fill_fgs is False
-                    fg_map_masked = fg_map.copy()
-                    mask_inds = np.where(~fg_mask)[0]
-                    fg_map_fill_value = (fg_map[fg_mask]).mean()
-                    fg_map_masked[mask_inds] = fg_map_fill_value
-                    outputs["fg_map_fill_value"] = fg_map_fill_value
-                elif dg_fill_fgs:
-                    print("downgrade-filling fg mask")
-                    fg_map_zero_masked = fg_map * fg_mask.astype(float)
-                    fg_map_zero_masked_dg = hp.ud_grade(fg_map_zero_masked, 512)
-                    fg_map_masked = fg_map.copy()
-                    mask_inds = np.where(~fg_mask)[0]
-                    fg_map_masked[mask_inds] = (hp.ud_grade(fg_map_zero_masked_dg, self.nside))[mask_inds]
-                else:
-                    fg_map_masked = fg_map * total_mask
-                    outputs["fg_map_fill_value"] = 0.
-                    #print("fg_map_masked.dtype, survey_mask_hpix.dtype:")
-                    #print(fg_map_masked.dtype, survey_mask_hpix.dtype)
-                    
-                fg_alms = hp.map2alm(fg_map_masked, lmax=mlmax)
-                #outputs["fg_masked_alms"] = fg_masked_alms
-                outputs["fg_mask"] = fg_mask
-            else:
-                fg_alms = hp.map2alm(fg_map, lmax=mlmax)
-
+        readers = {"tsz": lambda: self.get_tsz_temp(freq), "ksz": self.get_ksz_temp,
+                   "rksz": self.get_rksz_temp, "cib": lambda: self.get_cib_temp(freq),
+                   "radiops": lambda: self.get_radio_ps_temp(freq)}
+        use = {"tsz": tsz, "ksz": ksz, "rksz": rksz, "cib": cib, "radiops": radiops}
+        comp_alms = {}
+        for name in ["tsz", "ksz", "rksz", "cib", "radiops"]:
+            if not use[name]:
+                continue
+            print("get_sky: processing %s" % name)
+            m = np.asarray(readers[name](), dtype=np.float64)
+            if source_mask is not None:
+                m = fill(m, source_mask, source_fill)
+            if bl is not None:
+                m = hp.alm2map(curvedsky.almxfl(hp.map2alm(m, lmax=mlmax), bl), self.nside)
+            if halo_mask is not None:
+                m = fill(m, halo_mask, halo_fill)
+            if survey is not None:
+                m = m * survey
+            alm = hp.map2alm(m, lmax=mlmax)
+            if bl is not None:
+                alm = curvedsky.almxfl(alm, 1./bl)
+            comp_alms[name] = change_alm_lmax(alm, lmax) if lmax != mlmax else alm
+        outputs["fg_alms_components"] = comp_alms
+        fg_alms = np.zeros(hp.Alm.getsize(lmax), dtype=np.complex128)
+        for alm in comp_alms.values():
+            fg_alms += alm
         outputs["fg_alms"] = fg_alms
-        outputs["fg_map_hpix"] = fg_map
-        
+        if return_fg_map:
+            outputs["fg_map_hpix"] = hp.alm2map(fg_alms, self.nside)
+
+        cmb_out = None
         if cmb:
             if cmb_alms is None:
-                cmb_alms = self.get_cmb_lensed_orig_alms(
-                        lmax=lmax, survey_mask_hpix=survey_mask_hpix)
+                cmb_out = self.get_cmb_lensed_orig_alms(lmax=lmax, survey_mask_hpix=survey)
             else:
-                assert len(cmb_alms)==3
+                assert len(cmb_alms) == 3
                 cmb_map = hp.alm2map(cmb_alms[0], nside=self.nside)
-                if survey_mask_hpix is not None:
-                    cmb_map *= survey_mask_hpix
-                cmb_alms = hp.map2alm(cmb_map, lmax=mlmax)
-                #elif use_unlensed_cmb:
-                #    print("using unlensed cmb alms")
-                #    assert len(cmb_unlensed_alms)==3
-                #    cmb_map = hp.alm2map(cmb_unlensed_alms[0], nside=self.nside)
-                #    if survey_mask_hpix is not None:
-                #        cmb_map *= survey_mask_hpix
-                #    cmb_alms = hp.map2alm(cmb_map)
-                #else:
-                #    #Lens the cmb alms using the kappa field
-                #    print("cmb_unlensed_alms provided, lensing these")
-                #    cmb_lmax = hp.Alm.getlmax(cmb_unlensed_alms[0].size)
-                #    print("cmb lmax=%d"%cmb_lmax)
-                #    kappa_alms = self.get_kappa_alms(lmax=cmb_lmax)
-                #    def kappa_to_phi(kappa_alm):
-                #        return curvedsky.almxfl(
-                #            alm=kappa_alm,
-                #            lfilter=lambda x: 1./(x*(x+1)/2))
-                #    phi_alms = kappa_to_phi(kappa_alms).astype(np.complex64)
-                #    res = 0.5*utils.arcmin
-                #    proj='car'
-                #    shape, wcs = enmap.fullsky_geometry(res=res, proj=proj)
-                #    print("doing lensing on %s map with res %f"%(
-                #        proj, res/utils.arcmin))
-                #    print(shape, wcs, phi_alms.dtype, cmb_unlensed_alms[0].dtype)
-                #    t_lensed = lensing.lens_map_curved(
-                #        shape, wcs, phi_alms,
-                #        cmb_unlensed_alms[0])[0]
-                #    if survey_mask_hpix is not None:
-                #        cmb_alms = curvedsky.map2alm(t_lensed, lmax=cmb_lmax)
-                #        cmb_map = hp.alm2map(cmb_alms, self.nside)
-                #        cmb_alms = hp.map2alm(cmb_map*survey_mask_hpix, lmax=lmax)
-                #    else:
-                #        cmb_alms = curvedsky.map2alm(t_lensed, lmax=lmax)
-
-
-        total_alms = np.zeros(hp.Alm.getsize(lmax), dtype=np.complex128)
-        if cmb:
-            total_alms += cmb_alms.astype(np.complex128)
-        if has_fgs:
-            #fg_alms = hp.map2alm(fg_map, lmax=lmax)
-            total_alms += fg_alms
-            """
-            if fg_model_alms is not None:
-                fg_model_alms = change_alm_lmax(
-                    fg_model_alms, lmax)
-                fg_modelsub_alms = fg_alms - fg_model_alms
-                outputs["fg_modelsub_alms"] = fg_modelsub_alms
-            """
-        else:
-            fg_alms = np.zeros_like(total_alms)
-        #outputs["fg_alms"] = fg_alms
-        outputs["total_alms"] = total_alms
-        outputs["cmb_alms"] = cmb_alms
-        outputs["cmb_unlensed_alms"] = cmb_unlensed_alms
-
+                if survey is not None:
+                    cmb_map *= survey
+                cmb_out = change_alm_lmax(hp.map2alm(cmb_map, lmax=mlmax), lmax)
+        outputs["cmb_alms"] = cmb_out
+        outputs["total_alms"] = fg_alms + (0. if cmb_out is None else cmb_out)
         return outputs
-        
-    
+
+
 class SehgalSky(CMBSky):
     """
     Class for generating sims for the 
