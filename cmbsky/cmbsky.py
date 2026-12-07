@@ -11,6 +11,7 @@ from falafel.utils import change_alm_lmax
 import astropy.io.fits as afits
 import h5py
 from astropy.cosmology import FlatLambdaCDM, z_at_value
+from .halo_mask import halo_mask_radius as get_halo_mask_radii, disc_mask_healpix
 from astropy import units as u
 from astropy.coordinates import SkyCoord
 import astropy.units as units
@@ -308,7 +309,9 @@ class CMBSky(object):
         return ps_flux_mask
     
     def get_fg_mask(self, halo_mask_fgs=False, mmin=None, zmax=4.,
-                    halo_mask_radius=10.,
+                    halo_mask_radius=10., halo_radius_mode="fixed",
+                    halo_theta200m_factor=1., halo_radius_floor=0.,
+                    halo_radius_cap=None,
                     cib_flux_cut=None, flux_cut_freq=None,
                     radiops_flux_cut=None, nemo_mask_fgs=False,
                     nemo_catalog=None, nemo_snr_min=None,
@@ -327,10 +330,18 @@ class CMBSky(object):
                           dtype=bool)
 
         if halo_mask_fgs:
-            halo_mask = self.get_halo_mask(
-                mmin, halo_mask_radius,
-                zmax=zmax
-                )
+            if halo_radius_mode == "fixed":
+                halo_mask = self.get_halo_mask(
+                    mmin, halo_mask_radius,
+                    zmax=zmax
+                    )
+            else:
+                halo_mask = self.get_halo_mask(
+                    mmin, halo_mask_radius, zmax=zmax,
+                    radius_mode=halo_radius_mode,
+                    theta200m_factor=halo_theta200m_factor,
+                    radius_floor=halo_radius_floor,
+                    radius_cap=halo_radius_cap)
             fg_mask *= halo_mask
 
         if cib_flux_cut is not None:
@@ -1401,34 +1412,44 @@ class WebSky(CMBSky):
 
     def get_halo_mask(
             self, mmin, mask_radius,
-            zmax=None):
+            zmax=None, radius_mode="fixed",
+            theta200m_factor=1., radius_floor=0., radius_cap=None):
         """
         Load halo data and generate
         a mask to remove pixels
         containing halos with mass>mmin
-        and z<z_max
+        and z<z_max.
+        radius_mode="fixed": disc of mask_radius [arcmin] around every halo.
+        radius_mode="theta200m": disc of min(max(theta200m_factor*theta_200m, radius_floor), radius_cap) [arcmin]
+            per halo, with theta_200m from the catalogue M (~M_200m) and redshift.
         """
         self.load_halo_catalog(
             zmin=0., zmax=zmax,
-            mmin=mmin, cols=["ra","dec","M"])
+            mmin=mmin, cols=["ra","dec","M","redshift"])
         halodata = self.halodata
         num_halo=len(halodata)
 
         print("masking %d halos"%num_halo)
-        #Get halo ra/dec
-        """
-        vec = np.zeros((num_halo, 3))
-        vec[:,0] = halodata['x']
-        vec[:,1] = halodata['y']
-        vec[:,2] = halodata['z']
-        ra_deg,dec_deg = hp.vec2ang(vec, lonlat=True)
-        """
         dec,ra = np.radians(halodata['dec']),np.radians(halodata['ra'])
 
-        r = mask_radius*utils.arcmin
-        srcs = np.array([dec,ra])
-        halo_mask = (enmap.distance_from_healpix(
-            4096, srcs, rmax=r) >= r)
+        if radius_mode == "fixed":
+            r = mask_radius*utils.arcmin
+            srcs = np.array([dec,ra])
+            halo_mask = (enmap.distance_from_healpix(
+                self.nside, srcs, rmax=r) >= r)
+        elif radius_mode == "theta200m":
+            radius = get_halo_mask_radii(
+                halodata["M"], halodata["redshift"],
+                self.websky_cosmo["Omega_M"], self.websky_cosmo["h"],
+                theta200m_factor=theta200m_factor,
+                radius_floor=radius_floor*utils.arcmin,
+                radius_cap=(None if radius_cap is None else radius_cap*utils.arcmin))
+            print("halo mask radii [arcmin]: min %.2f, median %.2f, max %.2f"%(
+                radius.min()/utils.arcmin, np.median(radius)/utils.arcmin,
+                radius.max()/utils.arcmin))
+            halo_mask = disc_mask_healpix(self.nside, dec, ra, radius)
+        else:
+            raise ValueError("radius_mode must be 'fixed' or 'theta200m'")
         print("halo masking %d/%d pixels (f_sky = %.2f) in fgs"%(
             (~halo_mask).sum(),len(halo_mask),
             float((~halo_mask).sum())/len(halo_mask)))
