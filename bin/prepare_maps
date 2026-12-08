@@ -112,13 +112,18 @@ CL_FG_SMOOTH_N = 20 #set from config.cl_fg_smooth_n in main()
 
 def get_cl_fg_smooth(alm1, alm2=None, n=None):
     """Cross power of alm1 and alm2, smoothed with a boxcar of n multipoles
-    (default CL_FG_SMOOTH_N), normalised at the edges (no zero-padding bias)."""
+    (default CL_FG_SMOOTH_N), normalised at the edges (no zero-padding bias).
+    The monopole and dipole (ell < 2) are excluded from the average, so the large
+    foreground monopole does not leak into low ell, and are set to zero."""
     n = CL_FG_SMOOTH_N if n is None else n
     if alm2 is None:
         alm2=alm1
     cl = curvedsky.alm2cl(alm1, alm2)
+    use = (np.arange(len(cl)) >= 2).astype(float)
     window = np.ones(int(n))
-    return np.convolve(cl, window, mode="same") / np.convolve(np.ones_like(cl), window, mode="same")
+    out = np.convolve(cl*use, window, mode="same") / np.convolve(use, window, mode="same")
+    out[:2] = 0.
+    return out
 
 
 def get_disable_mpi():
@@ -1051,6 +1056,10 @@ def main():
                         print(i,j,"using total Cl from %s"%config.Cltot_from_file)
                         covmat[:,i,j] = Cltot_dict[freq_i,freq_j] * target_beam**2
                     covmat[:,j,i] = covmat[:,i,j]
+            #ell<2: the CMB theory, noise and (monopole/dipole-free) fg spectra are zero,
+            #so the covariance is singular there; those weights are not used, so set the
+            #covariance to the identity.
+            covmat[:2] = np.eye(n)
             np.save(opj(cmb_seed_output_dir, "covmat.npy"), covmat)
                     
             hilc.covMat = covmat
