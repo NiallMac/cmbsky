@@ -1156,29 +1156,34 @@ def main():
                     
             #Also save Nltts
             def get_Nltt_from_weights(w_T, w_T2=None):
+                """Noise (cross-)spectrum of two ILC combinations with weights w_T, w_T2 (lmax+1, n):
+                sum_i w_T[:,i] w_T2[:,i] Nltt_i, for noise uncorrelated between channels. The channel
+                Nltt are beam-deconvolved, and so are the saved ILC maps."""
                 if w_T2 is None:
                     w_T2 = w_T
                 Nltt = np.zeros(config.lmax_out+1)
-                w2_sum = np.zeros_like(Nltt)
                 for i in range(n):
                     Nltt += Cl_dict["Nltt_%s"%config.freqs[freq_inds[i]]][:config.lmax_out+1]*w_T[:,i][:config.lmax_out+1]*w_T2[:,i][:config.lmax_out+1]
-                    w2_sum += w_T[:,i][:config.lmax_out+1]*w_T2[:,i][:config.lmax_out+1]
-                Nltt /= w2_sum
                 return Nltt
-            
-            #Also save total and noise Cls for theory calcs
+
+            #Also save total and noise Cls for theory calcs. covmat (and so get_cov_from_weights) is in
+            #units of maps convolved with the target beam; the saved ILC maps are deconvolved from it, so
+            #divide their total power by target_beam**2
+            def get_total_cl_from_weights(w_T, w_T2=None):
+                cov = hilc.get_cov_from_weights(w_T, w_T2=w_T2)
+                return cov / target_beam[:len(cov)]**2
             for i,label_i in enumerate(labels):
                 for label_j in labels[i:]:
                     if label_i==label_j:
-                        Cl_dict["Cltt_total_%s"%label_i] = hilc.get_cov_from_weights(weight_dict["w_T_%s"%label_i])
-                        Cl_dict["Nltt_%s"%label_i] = get_Nltt_from_weights(weight_dict["w_T_%s"%label_i])[:config.lmax_out+1] / target_beam[:config.lmax_out+1]**2
+                        Cl_dict["Cltt_total_%s"%label_i] = get_total_cl_from_weights(weight_dict["w_T_%s"%label_i])
+                        Cl_dict["Nltt_%s"%label_i] = get_Nltt_from_weights(weight_dict["w_T_%s"%label_i])
                         Cl_dict["Clfg_%s"%label_i] = get_cl_fg_smooth(ilc_fg_alms[label_i]) / wfacs["w2"]
                         print("saving total Cl to key %s"%("Cltt_total_%s"%label_i))
                     else:
-                        Cl_dict["Cltt_total_%s_%s"%(label_i, label_j)] = hilc.get_cov_from_weights(
+                        Cl_dict["Cltt_total_%s_%s"%(label_i, label_j)] = get_total_cl_from_weights(
                             weight_dict["w_T_%s"%label_i], w_T2=weight_dict["w_T_%s"%label_j])
                         Cl_dict["Nltt_%s_%s"%(label_i, label_j)] = get_Nltt_from_weights(
-                            weight_dict["w_T_%s"%label_i], w_T2=weight_dict["w_T_%s"%label_j])[:config.lmax_out+1] / target_beam[:config.lmax_out+1]**2
+                            weight_dict["w_T_%s"%label_i], w_T2=weight_dict["w_T_%s"%label_j])
                         Cl_dict["Clfg_%s_%s"%(label_i,label_j)] = get_cl_fg_smooth(ilc_fg_alms[label_i], ilc_fg_alms[label_j]) / wfacs["w2"]
 
             """
