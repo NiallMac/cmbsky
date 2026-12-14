@@ -1610,6 +1610,102 @@ class AgoraSky(CMBSky):
         cmb_alms = hp.map2alm(m, lmax=lmax)
         return cmb_alms
     
+class AgoraComponentSky(WebSky):
+    """
+    Agora (Omori 2022) foregrounds at arbitrary frequencies, built from the official component files, with the
+    same conventions as WebSky: delta-function channels at the frequency in the label ("0145" = 145 GHz),
+    nside 4096 maps in uK_CMB, and halo masks from M_200m [M_sun] and redshift (get_halo_mask is inherited).
+    All components are the lensed versions, and halo positions are the lensed ones.
+      tSZ: Compton y (BAHAMAS T_AGN = 10^8 K) x y_to_deltaToverT(freq)
+      kSZ: frequency independent
+      CIB: log-log interpolation in frequency, pixel by pixel, between two band maps (see CIB_BANDS)
+      radio: catalogue fluxes (these include magnification) scaled with each source's own power law, the
+        95-150 GHz slope below 150 GHz and the 150-220 GHz slope above (an extrapolation above 220 GHz)
+    The cut halo catalogue is made by lensing_fg_bias_templates/bias_terms/make_agora_halo_catalog.py.
+    """
+    # CIB band maps: (file, effective frequency [GHz], divide the map by this to get MJy/sr at that frequency).
+    # ACT maps are in uK_CMB; their effective frequencies are those that reproduce the ACT-band tSZ maps from y
+    # (the 150 GHz uK and Jy/sr maps agree with a delta function at 148.6 GHz). The Planck 353 GHz map is in
+    # Jy/sr averaged over the band: 1.097 is the Planck CIB colour correction at 353 GHz.
+    CIB_BANDS = [("agora_len_mag_cibmap_act_90ghz_uk.fits", 95.2, flux_density_to_temp(95.2)),
+                 ("agora_len_mag_cibmap_act_150ghz_uk.fits", 148.8, flux_density_to_temp(148.8)),
+                 ("agora_len_mag_cibmap_act_220ghz_uk.fits", 222.5, flux_density_to_temp(222.5)),
+                 ("agora_len_mag_cibmap_planck_353ghz.fits", 353., 1.e6 * 1.097)]
+    RADIO_CATALOG = ("agora_radiocat_len_universemachine_trinity_95_150_220ghz_randflux_"
+                     "datta2018_truncgauss.0.fits")
+
+    def __init__(self, data_dir):
+        print("initialising AgoraComponentSky with data_dir %s"%data_dir)
+        # websky_cosmo is the attribute get_halo_mask uses for theta_200m: here the MDPL2 cosmology
+        super().__init__(data_dir, halo_catalog_name="agora_halos_M200m_gt1e14Msun.npz",
+                         websky_cosmo={'Omega_M': 0.3071, 'Omega_B': 0.0482, 'Omega_L': 0.6929,
+                                       'h': 0.6777, 'sigma_8': 0.8228, 'n_s': 0.96})
+
+    def _read_component(self, filename):
+        m = hp.read_map(opj(self.data_dir, filename), field=0, dtype=np.float32)
+        return hp.ud_grade(m.astype(np.float64), self.nside)
+
+    def load_halo_catalog(self, mmin=0., mmax=np.inf, zmin=0., zmax=np.inf, cols=None):
+        """Halos (and subhalos) as a recarray with M [M_sun, M_200m], redshift, ra, dec (lensed) [deg]"""
+        assert mmin >= 1.e14, "the cut Agora catalogue only has halos above 1e14 M_sun"
+        cat = np.load(opj(self.data_dir, self.halo_catalog_name))
+        zmax = np.inf if zmax is None else zmax
+        use = ((cat["M"] > mmin) & (cat["M"] < mmax) & (cat["redshift"] >= zmin) & (cat["redshift"] <= zmax))
+        cols = ["ra", "dec", "M", "redshift"] if cols is None else cols
+        self.halodata = np.zeros(use.sum(), dtype=[(c, np.float64) for c in cols])
+        for c in cols:
+            self.halodata[c] = cat[c][use]
+        print("read halo catalog with %d halos"%len(self.halodata))
+        return self.halodata
+
+    def get_tsz_temp(self, freq_label):
+        y = self._read_component("agora_ltszNG_bahamas80_bnd_unb_1.0e+12_1.0e+18_lensed.fits")
+        return y * y_to_deltaToverT(float(freq_label))
+
+    def get_ksz_temp(self):
+        return self._read_component("agora_lkszNG_bahamas80_bnd_unb_1.0e+12_1.0e+18_lensed.fits")
+
+    def get_cib_intensity(self, freq_label):
+        """CIB in MJy/sr at the given frequency"""
+        freq = float(freq_label)
+        band_freqs = [band[1] for band in self.CIB_BANDS]
+        assert freq <= band_freqs[-1], "no CIB band above %.0f GHz"%band_freqs[-1]
+        # the two bands to interpolate between (the lowest two also serve just below 95 GHz)
+        i_low = max(np.searchsorted(band_freqs, freq) - 1, 0)
+        (file_low, freq_low, unit_low), (file_high, freq_high, unit_high) = self.CIB_BANDS[i_low:i_low+2]
+        intensity_low = self._read_component(file_low) / unit_low
+        intensity_high = self._read_component(file_high) / unit_high
+        weight_high = np.log(freq / freq_low) / np.log(freq_high / freq_low)
+        return intensity_low**(1. - weight_high) * intensity_high**weight_high
+
+    def get_cib_temp(self, freq_label):
+        return self.get_cib_intensity(freq_label) * get_cib_conversion_factor(freq_label)
+
+    def get_cib_flux_mask(self, freq_label, flux_cut):
+        return self.get_flux_mask(self.get_cib_intensity(freq_label), flux_cut)
+
+    def get_radio_ps_map(self, freq_label):
+        """Radio sources in MJy/sr at the given frequency"""
+        freq = float(freq_label)
+        with afits.open(opj(self.data_dir, self.RADIO_CATALOG), memmap=True) as f:
+            cat = f[1].data
+            flux_150 = np.array(cat["I150"], dtype=np.float64)      # Jy
+            other_freq, other_column = (95., "I95") if freq < 150. else (220., "I220")
+            flux_other = np.array(cat[other_column], dtype=np.float64)
+            ra, dec = np.array(cat["RAL"], dtype=np.float64), np.array(cat["DECL"], dtype=np.float64)
+        slope = np.log(flux_other / flux_150) / np.log(other_freq / 150.)
+        flux = flux_150 * (freq / 150.)**slope
+        pixels = hp.ang2pix(self.nside, ra, dec, lonlat=True)
+        flux_map = np.bincount(pixels, weights=flux, minlength=hp.nside2npix(self.nside))
+        return flux_map / 1.e6 / hp.nside2pixarea(self.nside)
+
+    def get_kappa_alms(self, lmax=4000):
+        return change_alm_lmax(hp.read_alm(opj(self.data_dir, "kappa_alm_lmax6000.fits")), lmax)
+
+    def get_cmb_lensed_orig_alms(self, lmax=None, survey_mask_hpix=None):
+        raise NotImplementedError("use the lensed CMBs in data_dir/lensed_cmb_lmax5000_res0.5")
+
+
 class WebSkyOld(WebSky):
     def __init__(self,
                  data_dir,

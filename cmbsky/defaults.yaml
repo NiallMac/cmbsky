@@ -7,6 +7,7 @@ prepare_map:
     sehgal10_dir: '/global/cfs/projectdirs/act/data/sehgal_et_al_sims/cosmo_sim_maps/July2009/inputs/microwaveSky'
     sehgal10_rot1_dir: '/global/cfs/projectdirs/act/data/maccrann/sehgal10_rot1'
     agora_dir: '/global/cfs/projectdirs/act/data/agora_sims/outputs'
+    agora_components_dir: '/global/cfs/projectdirs/act/data/maccrann/agora'
     lensed_cmb_file: sNone
     use_unlensed_cmb: False
 
