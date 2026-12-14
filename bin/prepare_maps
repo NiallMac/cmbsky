@@ -18,7 +18,7 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 from orphics import maps
-from cmbsky import WebSky, SehgalSky, Sehgal10Sky, WebSkyOld, Seghal10Rot1Sky, AgoraSky, AgoraComponentSky, sim_noise_map
+from cmbsky import WebSky, SehgalSky, Sehgal10Sky, WebSkyOld, Seghal10Rot1Sky, AgoraSky, sim_noise_map
 from cmbsky.utils import safe_mkdir, get_disable_mpi, get_cmb_alm_unlensed, ClBinner
 import argparse
 import errno
@@ -396,8 +396,6 @@ def main():
         cmbsky = Seghal10Rot1Sky(config.sehgal10_rot1_dir)
     elif config.sim_name == "agora":
         cmbsky = AgoraSky(config.agora_dir)
-    elif config.sim_name == "agora_components":
-        cmbsky = AgoraComponentSky(config.agora_components_dir)
     else:
         raise ValueError("""sim_name should be websky, sehgal or sehgal10""")
     if config.nemo_true_zmax is not None:

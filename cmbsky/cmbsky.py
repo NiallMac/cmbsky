@@ -1500,117 +1500,7 @@ class WebSky(CMBSky):
         return cmb_alms
 
 
-class AgoraSky(CMBSky):
-    """
-    Apparently these sims are in galactic coordinates. I'm not
-    sure if this matters....
-    """
-    nside=4096
-    def __init__(self,
-                 data_dir):
-        print("initalising AgoraSky with data_dir %s"%data_dir)
-        super().__init__(data_dir)
-
-    def get_cib_flux_mask(self, freq, flux_cut):
-        """
-        Get a mask which excludes regions with
-        flux greater than flux_cut, in mJY.
-        """
-        cib_temp = self.get_cib_temp(freq)
-        cib_flux_density_MJy = cib_temp / get_cib_conversion_factor(freq)
-        return self.get_flux_mask(
-            cib_flux_density_MJy, flux_cut)
-        
-    def get_cib_temp_old(self, freq):
-        if freq in ["353","545"]:
-            filename = opj(self.data_dir, "cib", "planck",
-                           "len/uk", "mdpl2_len_mag_cibmap_planck_%d_uk.fits"%int(freq)
-                           )
-        elif freq in ["150"]:
-            filename = opj(self.data_dir, "cib", "act",
-                           "len/uk", "mdpl2_len_mag_cibmap_act_%d_uk.fits"%int(freq)
-                           )
-        elif freq=="90":
-            filename = opj(self.data_dir, "cib", "act",
-                           "len/uk", "mdpl2_len_mag_cibmap_act_%d_uk.fit"%int(freq)
-                           )
-
-        return hp.ud_grade(
-            hp.read_map(filename), self.nside)
-
-
-    def get_allfg_temp(self, freq):
-        if freq in ["217", "353", "545"]:
-            allfg_filename = opj(self.data_dir, "planck",
-                           "agora_planck_%dghz_lcmbNG_lcibNG_ltszNGbahamas80scaled1.000_lkszNGbahamas80_lradNG_uk.fits"%int(freq)
-                           )
-            cmb_filename = opj(self.data_dir, "act",
-                               "agora_act_220ghz_lcmbNG_uk.fits"
-                               )
-        else:
-            allfg_filename = opj(self.data_dir, "act",
-                           "agora_act_%dghz_lcmbNG_lcibNG_ltszNGbahamas80_lkszNGbahamas80_lradNG_uk.fits"%int(freq)
-                           )
-            cmb_filename = opj(self.data_dir, "act",
-                               "agora_act_220ghz_lcmbNG_uk.fits"
-                               )
-        return hp.ud_grade(
-            hp.read_map(allfg_filename)-hp.read_map(cmb_filename), self.nside)
-    
-    def get_cib_temp(self, freq):
-        if freq in ["353","545"]:
-            filename = opj(self.data_dir, "planck",
-                           "agora_planck_%sghz_lcibNG_uk.fits"%freq
-                           )
-        else:
-            filename = opj(self.data_dir, "act",
-                           "agora_act_%sghz_lcibNG_uk.fits"%int(freq)
-                           )
-
-        return hp.ud_grade(
-            hp.read_map(filename), self.nside)
-
-
-    def get_tsz_temp(self, freq):
-        if freq in ["353","545"]:
-            filename = opj(self.data_dir, "planck",
-                           "agora_planck_%sghz__ltszNGbahamas80scaled1.000_uk.fits"%freq)
-                           
-        else:
-            filename = opj(self.data_dir, "act",
-                           "agora_act_%sghz_ltszNGbahamas80_uk.fits"%freq)
-                           
-        return hp.ud_grade(hp.read_map(filename), self.nside)
-
-    def get_radio_ps_temp(self, freq):
-        if freq in ["353","545"]:
-            filename = opj(self.data_dir, "planck",
-                           "agora_planck_%sghz_lradNG_uk.fits"%freq
-                           )
-        else:
-            filename = opj(self.data_dir, "act",
-                           "agora_act_%sghz_lradNG_uk.fits"%int(freq)
-                           )
-        return hp.ud_grade(
-            hp.read_map(filename), self.nside)
-
-    def get_ksz_temp(self):
-        filename = opj(self.data_dir, "act",
-                           "agora_act_90ghz_lkszNGbahamas80_uk.fits"
-                           )
-        return hp.ud_grade(
-            hp.read_map(filename), self.nside)
-
-    def get_cmb_lensed_orig_alms(self, lmax=None, survey_mask_hpix=None):
-        filename = opj(self.data_dir, "act", "agora_act_150ghz_lcmbNG_uk.fits")
-        m = hp.ud_grade(hp.read_map(filename), self.nside)
-        if survey_mask_hpix is not None:
-            m *= hp.ud_grade(survey_mask_hpix, 4096)
-            
-        cmb_alms = hp.map2alm(m, lmax=lmax)
-        return cmb_alms
-    
-class AgoraComponentSky(WebSky):
+class AgoraSky(WebSky):
     """
     Agora (Omori 2022) foregrounds at arbitrary frequencies, built from the official component files, with the
     same conventions as WebSky: delta-function channels at the frequency in the label ("0145" = 145 GHz),
@@ -1635,7 +1525,7 @@ class AgoraComponentSky(WebSky):
                      "datta2018_truncgauss.0.fits")
 
     def __init__(self, data_dir):
-        print("initialising AgoraComponentSky with data_dir %s"%data_dir)
+        print("initialising AgoraSky with data_dir %s"%data_dir)
         # websky_cosmo is the attribute get_halo_mask uses for theta_200m: here the MDPL2 cosmology
         super().__init__(data_dir, halo_catalog_name="agora_halos_M200m_gt1e14Msun.npz",
                          websky_cosmo={'Omega_M': 0.3071, 'Omega_B': 0.0482, 'Omega_L': 0.6929,
